@@ -147,6 +147,7 @@ static uint32_t g_cpu_mhz        = 700u;
 
 static uint8_t  g_init_scaling   = 0u;
 static uint8_t  g_init_lb1610    = 0u;
+static uint8_t  g_init_vsync70   = 0u;
 static uint32_t g_bar0           = 0u;
 static uint32_t g_init_ext_eax   = 0u;
 static uint32_t g_init_ext_ebp   = 0u;
@@ -505,10 +506,14 @@ static void s3_set_cfg(uint8_t backend, uint8_t scaler_mask, uint8_t mmx_on, uin
 static void s3_restore_initial_all(void) {
     if (!g_init_scaling)
         s3_cmd(2u, 0);
-    s3_set_cfg(s3_ext_cfg_backend_ex(g_init_ext_eax, g_init_ext_ebp),
-               (uint8_t)((g_init_ext_eax >> 2) & 0x1Fu),
-               (g_init_ext_eax & (1u << 7)) ? 1u : 0u,
-               (g_init_ext_eax & (1u << 8)) ? 1u : 0u);
+    struct S3ApiRegs r = { 0 };
+    r.eax = 7u;
+    r.ebx = s3_pack_cfg_ebx(s3_ext_cfg_backend_ex(g_init_ext_eax, g_init_ext_ebp),
+                            (uint8_t)((g_init_ext_eax >> 2) & 0x1Fu),
+                            (g_init_ext_eax & (1u << 7)) ? 1u : 0u,
+                            (g_init_ext_eax & (1u << 8)) ? 1u : 0u, 0u);
+    r.ebx = s3_pack_cfg_vsync70(r.ebx, (int8_t)g_init_vsync70);
+    s3_call(&r);
     s3_cmd(g_init_lb1610 ? 3u : 4u, 0);
     if (g_init_scaling)
         s3_cmd(1u, 0);
@@ -1914,6 +1919,7 @@ int com16_main(void) {
     s3_call(&ext0);
     g_init_ext_eax = ext0.eax;
     g_init_ext_ebp = ext0.ebp;
+    g_init_vsync70 = s3_ext_is_vsync70(ext0.ebp);
 
     if (!calibrate_tsc_khz()) {
         write_err("S3S2MARK: BDA timer tick stalled during TSC calibration.\r\n");
@@ -1969,6 +1975,16 @@ int com16_main(void) {
     s3_call(&vbe);
     g_vbe_virt_ok  = ((vbe.eax & 5u) == 5u && vbe.ebx != 0u) ? 1u : 0u;
     g_vbe_xms_phys = vbe.ebx;
+
+    /* Force physical VBlank pacing during benchmark verification so every frame flip is measured. */
+    if (g_init_vsync70) {
+        struct S3ApiRegs c0 = { 0 };
+        c0.eax = 7u;
+        c0.ebx = s3_pack_cfg_vsync70(
+            s3_pack_cfg_ebx(s3_ext_cfg_backend_ex(g_init_ext_eax, g_init_ext_ebp),
+                            g_init_sc_mask, g_cfg_mmx, g_cfg_mmx2, 0u), 0);
+        s3_call(&c0);
+    }
 
     measure_refresh_rate();
     run_benchmark_suite();

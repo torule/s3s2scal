@@ -38,6 +38,8 @@ enum s3_active_scaler {
 /* SET_CONFIG (AL=0x07) EBX extension flags */
 #define S3_CFG_FLAG_AUTO_BACKEND (1u << 14)
 #define S3_CFG_FLAG_EXT_BACKEND  (1u << 15)
+#define S3_CFG_FLAG_SET_VSYNC70  (1u << 20)
+#define S3_CFG_FLAG_VSYNC70_ON   (1u << 21)
 
 /* GET_EXT_STATUS (AL=0x06) EBP extension word */
 #define S3_EXT_EBP_MAGIC         0x53320000u
@@ -45,6 +47,7 @@ enum s3_active_scaler {
 #define S3_EXT_EBP_HW_FP         (1u << 9)
 #define S3_EXT_EBP_MAX_OVRD      (1u << 10)
 #define S3_EXT_EBP_SINGLE_BUF    (1u << 11)
+#define S3_EXT_EBP_VSYNC70       (1u << 12)
 
 static inline uint8_t s3_backend_is_hw_overlay(uint8_t backend) {
     return (backend != BACKEND_CPU) ? 1u : 0u;
@@ -102,6 +105,10 @@ static inline uint8_t s3_ext_is_single_buf(uint32_t ebp) {
     return ((ebp & 0xFFFF0000u) == S3_EXT_EBP_MAGIC && (ebp & S3_EXT_EBP_SINGLE_BUF)) ? 1u : 0u;
 }
 
+static inline uint8_t s3_ext_is_vsync70(uint32_t ebp) {
+    return ((ebp & 0xFFFF0000u) == S3_EXT_EBP_MAGIC && (ebp & S3_EXT_EBP_VSYNC70)) ? 1u : 0u;
+}
+
 static inline uint32_t s3_pack_cfg_ebx(uint8_t backend, uint8_t scalers,
                                        uint8_t mmx, uint8_t mmx2, uint8_t set_max) {
     return ((backend == BACKEND_CPU) ? 1u : 0u)
@@ -118,6 +125,12 @@ static inline uint32_t s3_pack_cfg_ebx(uint8_t backend, uint8_t scalers,
 static inline uint32_t s3_pack_cfg_vbe(uint32_t ebx, int8_t act_vbe) {
     if (act_vbe >= 0)
         ebx |= (1u << 12) | ((act_vbe != 0) ? (1u << 13) : 0u);
+    return ebx;
+}
+
+static inline uint32_t s3_pack_cfg_vsync70(uint32_t ebx, int8_t act_vsync70) {
+    if (act_vsync70 >= 0)
+        ebx |= S3_CFG_FLAG_SET_VSYNC70 | ((act_vsync70 != 0) ? S3_CFG_FLAG_VSYNC70_ON : 0u);
     return ebx;
 }
 
@@ -155,6 +168,7 @@ struct S3CmdActions {
     int8_t   act_lb1610;     /* -1 = unchanged, 0 = NOLB1610, 1 = LB1610 */
     int8_t   set_backend;    /* -1 = unchanged, -2 = AUTO, 0 = S2, 1 = CPU, 2 = CT_HIQV */
     int8_t   act_vbe;        /* -1 = unchanged, 0 = NOVBE, 1 = VBE */
+    int8_t   act_vsync70;    /* -1 = unchanged, 0 = NOVSYNC70, 1 = VSYNC70 */
     uint8_t  scaler_set_mask;
     uint8_t  scaler_clr_mask;
     uint8_t  simd_set_mask;
@@ -219,6 +233,7 @@ static inline void s3p_init_actions(struct S3CmdActions *act) {
     act->act_lb1610      = -1;
     act->set_backend     = -1;
     act->act_vbe         = -1;
+    act->act_vsync70     = -1;
     act->scaler_set_mask = 0u;
     act->scaler_clr_mask = 0u;
     act->simd_set_mask   = 0u;
@@ -300,6 +315,12 @@ static inline void s3p_parse_cmdline(const char *cmd, uint16_t max_len, int is_j
             act->has_any_cfg = 1u;
         } else if (s3p_tok_eq(tok, len, "NOVBE")) {
             act->act_vbe = 0;
+            act->has_any_cfg = 1u;
+        } else if (s3p_tok_eq(tok, len, "VSYNC70")) {
+            act->act_vsync70 = 1;
+            act->has_any_cfg = 1u;
+        } else if (s3p_tok_eq(tok, len, "NOVSYNC70")) {
+            act->act_vsync70 = 0;
             act->has_any_cfg = 1u;
         } else if (s3p_parse_backend_val(tok, len, &act->set_backend)) {
             act->has_any_cfg = 1u;

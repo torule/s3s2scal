@@ -67,6 +67,7 @@ static uint8_t  g_ct_hiqv_hw = 0;
 static uint8_t  g_init_scaling = 0;
 static uint8_t  g_init_lb1610 = 0;
 static uint8_t  g_init_vbe_virt = 1;
+static uint8_t  g_init_vsync70 = 0;
 static uint32_t g_bar0 = 0;
 static uint32_t g_init_ext_eax = 0;
 static uint32_t g_init_ext_ebp = 0;
@@ -178,17 +179,6 @@ static void s3_apply_state(uint8_t enable, uint8_t lb1610) {
     s3_cmd(enable ? 1u : 2u, 0);
 }
 
-static uint32_t s3_set_ext_cfg(uint8_t backend, uint8_t scaler_mask, uint8_t mmx_on,
-                               uint8_t mmx2_on, uint32_t max_wh_packed, int set_max) {
-    struct S3ApiRegs r = { 0 };
-    r.eax = 7u;
-    r.ebx = s3_pack_cfg_ebx(backend, scaler_mask, mmx_on, mmx2_on, set_max ? 1u : 0u);
-    if (set_max)
-        r.ecx = max_wh_packed;
-    s3_call(&r);
-    return r.eax;
-}
-
 static void s3_restore_initial(void) {
     if (!g_s3_loaded)
         return;
@@ -199,6 +189,7 @@ static void s3_restore_initial(void) {
                             (g_init_ext_eax & (1u << 7)) ? 1u : 0u,
                             (g_init_ext_eax & (1u << 8)) ? 1u : 0u, 0u);
     r.ebx = s3_pack_cfg_vbe(r.ebx, (int8_t)g_init_vbe_virt);
+    r.ebx = s3_pack_cfg_vsync70(r.ebx, (int8_t)g_init_vsync70);
     s3_call(&r);
     s3_apply_state(g_init_scaling, g_init_lb1610);
 }
@@ -408,7 +399,14 @@ static void run_selftest_suite(void) {
             struct S3ApiRegs ext0 = { 0 };
             ext0.eax = 6u;
             s3_call(&ext0);
-            uint32_t cfg_err = s3_set_ext_cfg(1u, 0x1Du, 0u, 0u, 0u, 0); /* CPU, Scale2/3/4x+NN, no Bilin, no MMX/MMX2 */
+            uint32_t cfg_err;
+            {
+                struct S3ApiRegs c0 = { 0 };
+                c0.eax = 7u;
+                c0.ebx = s3_pack_cfg_vsync70(s3_pack_cfg_ebx(1u, 0x1Du, 0u, 0u, 0u), 0);
+                s3_call(&c0);
+                cfg_err = c0.eax;
+            }
             struct S3ApiRegs ext1 = { 0 };
             ext1.eax = 6u;
             s3_call(&ext1);
@@ -431,31 +429,75 @@ static void run_selftest_suite(void) {
                 if (c1 != c0 || c2 != (c1 ^ 1u))
                     err = "CPU backend P_DIRTY fail";
             }
-            (void)s3_set_ext_cfg(s3_ext_cfg_backend_ex(ext0.eax, ext0.ebp),
-                                 (uint8_t)((ext0.eax >> 2) & 0x1Fu),
-                                 (ext0.eax & (1u << 7)) ? 1u : 0u,
-                                 (ext0.eax & (1u << 8)) ? 1u : 0u,
-                                 0u, 0);
-        }
-        if (!err) {
-            /* Verify JEMM386 ?PAGEMAP V86 PTE P_DIRTY idle skip & dirty wake */
-            int10_set_mode(0x13u);
-            query_s3_dbg(g_dbg_u32);
-            if ((g_dbg_u32[27 * 2 + 1] & 0x01000000u) == 0u) {
-                err = "V86 PTE map probe failed";
-            } else {
-                wait_vblank(0x3DAu);
+            {
+                struct S3ApiRegs cr = { 0 };
+                cr.eax = 7u;
+                cr.ebx = s3_pack_cfg_vsync70(
+                    s3_pack_cfg_ebx(s3_ext_cfg_backend_ex(ext0.eax, ext0.ebp),
+                                    (uint8_t)((ext0.eax >> 2) & 0x1Fu),
+                                    (ext0.eax & (1u << 7)) ? 1u : 0u,
+                                    (ext0.eax & (1u << 8)) ? 1u : 0u, 0u), 0);
+                s3_call(&cr);
+            }
+            if (!err) {
+                /* Verify JEMM386 ?PAGEMAP V86 PTE P_DIRTY idle skip & dirty wake */
+                int10_set_mode(0x13u);
                 query_s3_dbg(g_dbg_u32);
-                uint32_t fb0 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
-                wait_vblank(0x3DAu);
-                query_s3_dbg(g_dbg_u32);
-                uint32_t fb1 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
-                apoke8(0x0010u, 0x5Au);
-                wait_vblank(0x3DAu);
-                query_s3_dbg(g_dbg_u32);
-                uint32_t fb2 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
-                if (fb1 != fb0 || fb2 != (fb1 ^ 1u))
-                    err = "PTE P_DIRTY gate/flip fail";
+                if ((g_dbg_u32[27 * 2 + 1] & 0x01000000u) == 0u) {
+                    err = "V86 PTE map probe failed";
+                } else {
+                    wait_vblank(0x3DAu);
+                    query_s3_dbg(g_dbg_u32);
+                    uint32_t fb0 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
+                    wait_vblank(0x3DAu);
+                    query_s3_dbg(g_dbg_u32);
+                    uint32_t fb1 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
+                    apoke8(0x0010u, 0x5Au);
+                    wait_vblank(0x3DAu);
+                    query_s3_dbg(g_dbg_u32);
+                    uint32_t fb2 = (g_dbg_u32[27 * 2 + 1] >> 16) & 1u;
+                    if (fb1 != fb0 || fb2 != (fb1 ^ 1u))
+                        err = "PTE P_DIRTY gate/flip fail";
+                }
+            }
+            if (!err) {
+                /* Verify VSYNC70/NOVSYNC70 API toggle and synthetic 70Hz 0x3DA transitions */
+                struct S3ApiRegs c70 = { 0 };
+                c70.eax = 7u;
+                c70.ebx = s3_pack_cfg_vsync70(
+                    s3_pack_cfg_ebx(s3_ext_cfg_backend_ex(ext0.eax, ext0.ebp),
+                                    (uint8_t)((ext0.eax >> 2) & 0x1Fu),
+                                    (ext0.eax & (1u << 7)) ? 1u : 0u,
+                                    (ext0.eax & (1u << 8)) ? 1u : 0u, 0u), 1);
+                s3_call(&c70);
+                struct S3ApiRegs ext70 = { 0 };
+                ext70.eax = 6u;
+                s3_call(&ext70);
+                if (c70.eax != 0u || !s3_ext_is_vsync70(ext70.ebp)) {
+                    err = "VSYNC70 ON API mismatch";
+                } else if (!poll_status_transitions(0x3DAu, 0x08u) ||
+                           !poll_status_transitions(0x3DAu, 0x01u)) {
+                    err = "VSYNC70 0x3DA synth stuck";
+                } else {
+                    wait_vblank(0x3DAu);
+                    uint32_t t0 = get_ticks();
+                    for (uint32_t vi = 0u; vi < 14u; vi++)
+                        wait_vblank(0x3DAu);
+                    uint32_t dt = get_ticks() - t0;
+                    if (dt < 2u || dt > 6u)
+                        err = "VSYNC70 cadence out of range";
+                }
+                c70.eax = 7u;
+                c70.ebx = s3_pack_cfg_vsync70(
+                    s3_pack_cfg_ebx(s3_ext_cfg_backend_ex(ext0.eax, ext0.ebp),
+                                    (uint8_t)((ext0.eax >> 2) & 0x1Fu),
+                                    (ext0.eax & (1u << 7)) ? 1u : 0u,
+                                    (ext0.eax & (1u << 8)) ? 1u : 0u, 0u), 0);
+                s3_call(&c70);
+                ext70.eax = 6u;
+                s3_call(&ext70);
+                if (!err && (c70.eax != 0u || s3_ext_is_vsync70(ext70.ebp)))
+                    err = "NOVSYNC70 API mismatch";
             }
         }
         query_s3_dbg(g_dbg_u32);
@@ -1702,6 +1744,7 @@ int com16_main(void) {
         s3_call(&ext);
         g_init_ext_eax = ext.eax;
         g_init_ext_ebp = ext.ebp;
+        g_init_vsync70 = s3_ext_is_vsync70(ext.ebp);
         struct S3ApiRegs vs = { 0 };
         vs.eax = 8u;
         s3_call(&vs);

@@ -26,7 +26,7 @@
 .set S3_VER_MAJOR, 0
 .endif
 .ifndef S3_VER_MINOR
-.set S3_VER_MINOR, 1
+.set S3_VER_MINOR, 2
 .endif
 
 .section .data

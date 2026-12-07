@@ -32,6 +32,7 @@ uint8_t  g_scaling_enabled = 0;
 uint8_t  g_lb1610_mode = 0;
 uint8_t  g_pixel_555 = 0;
 uint8_t  g_cfg_vbe_virt = 1u;
+uint8_t  g_cfg_vsync70 = 0u;
 
 static uint8_t  g_cfg_backend = BACKEND_SAVAGE_IX_S2;
 static uint8_t  g_active_backend = BACKEND_SAVAGE_IX_S2;
@@ -1316,6 +1317,10 @@ int hw_is_overlay_backend(void) {
     return active_backend_ops()->caps.is_overlay ? 1 : 0;
 }
 
+int hw_is_lfb_wc(void) {
+    return (g_lfb_wc_mapped != 0u) ? 1 : 0;
+}
+
 int hw_primary_uses_dac(void) {
     return (g_active_vbe_bpp == 8u) ? 1 : 0;
 }
@@ -1640,7 +1645,8 @@ void jlm_v86_api_c(struct Client_Reg_Struc *pcl) {
                         | ((shown_ops && shown_ops->caps.is_overlay) ? S3_EXT_EBP_HW_OVERLAY : 0u)
                         | (hw_fp ? S3_EXT_EBP_HW_FP : 0u)
                         | (max_ovrd ? S3_EXT_EBP_MAX_OVRD : 0u)
-                        | (scaler_is_single_buffered() ? S3_EXT_EBP_SINGLE_BUF : 0u);
+                        | (scaler_is_single_buffered() ? S3_EXT_EBP_SINGLE_BUF : 0u)
+                        | (g_cfg_vsync70 ? S3_EXT_EBP_VSYNC70 : 0u);
         break;
     }
     case 0x07u: {
@@ -1676,6 +1682,13 @@ void jlm_v86_api_c(struct Client_Reg_Struc *pcl) {
             g_cfg_vbe_virt = (fl & (1u << 13)) ? 1u : 0u;
             if (g_cfg_vbe_virt)
                 hw_ensure_vbe_ready(pcl);
+        }
+        if (fl & S3_CFG_FLAG_SET_VSYNC70) {
+            uint8_t nv = (fl & S3_CFG_FLAG_VSYNC70_ON) ? 1u : 0u;
+            if (nv != g_cfg_vsync70) {
+                g_cfg_vsync70 = nv;
+                vv_reset_vsync70();
+            }
         }
 
         if (vv_is_active()) {
@@ -1742,6 +1755,8 @@ static void apply_jload_cmdline(const char *cmd) {
         g_lb1610_mode = (uint8_t)act.act_lb1610;
     if (act.act_vbe >= 0)
         g_cfg_vbe_virt = (uint8_t)act.act_vbe;
+    if (act.act_vsync70 >= 0)
+        g_cfg_vsync70 = (uint8_t)act.act_vsync70;
     if (act.set_backend == BACKEND_AUTO)
         g_cfg_backend = default_hw_backend();
     else if (act.set_backend >= 0)

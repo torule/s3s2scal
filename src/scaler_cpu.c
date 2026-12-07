@@ -819,13 +819,14 @@ void scaler_present_frame(const uint16_t *cpu_staging, uint32_t src_w, uint32_t 
         uint16_t *out0 = g_bilin_hbuf;
         uint16_t *out1 = g_bilin_hbuf + BILIN_MAX_PLANE_U16;
         uint16_t *out2 = g_bilin_hbuf + (2u * BILIN_MAX_PLANE_U16);
+        int lfb_wc = hw_is_lfb_wc();
 
         if (kind == ACT_SCALER_SCALE2X) {
             uint32_t w2 = src_w << 1;
-            /* MMX/MMX2 ALU is light enough that staging 2 output rows in L1 WB RAM and streaming
-               sequentially beats direct interleaved WC writes; Scalar skips staging to avoid an extra
-               WB pass when direct uint16 stores to 2 lines fit cleanly inside PIII's 6 WC buffers. */
-            int stage_wb = (simd != SIMD_LEVEL_SCALAR && (src_w & 3u) == 0u);
+            /* On PAT=WC (PIII), MMX/MMX2 stages 2 output rows in L1 WB RAM and bursts sequentially,
+               while Scalar avoids double-writing. On non-WC (P55C/WT), interleaved 16-bit writes hit
+               PCI without write-combining, so staging Scalar rows in WB RAM avoids interleaved PCI penalties. */
+            int stage_wb = (!lfb_wc || (simd != SIMD_LEVEL_SCALAR && (src_w & 3u) == 0u));
             for (uint32_t sy = 0u; sy < src_h; sy++) {
                 if (!g_emit_dirty[sy])
                     continue;
@@ -846,10 +847,9 @@ void scaler_present_frame(const uint16_t *cpu_staging, uint32_t src_w, uint32_t 
             }
         } else if (kind == ACT_SCALER_SCALE3X) {
             uint32_t w3 = src_w * 3u;
-            /* MMX/MMX2 emit 24-byte STORE_3X_ROW bursts across 3 WC streams (fitting PIII's 6 WC buffers)
-               so Scale3x's heavy ALU overlaps WC bus drains (WB staging serializes them: +0.6..+1.4 ms);
-               Scalar's narrow stores thrash WC fill buffers, so staging in WB RAM saves ~0.7..1.7 ms. */
-            int direct_wc = (simd != SIMD_LEVEL_SCALAR && (src_w & 3u) == 0u);
+            /* Direct 24-byte multi-line writes overlap Scale3x ALU cleanly only when PAT=WC is active;
+               without WC, stage in WB RAM and burst row-by-row via copy_line_mmx/scalar. */
+            int direct_wc = (lfb_wc && simd != SIMD_LEVEL_SCALAR && (src_w & 3u) == 0u);
             for (uint32_t sy = 0u; sy < src_h; sy++) {
                 if (!g_emit_dirty[sy])
                     continue;
@@ -878,7 +878,7 @@ void scaler_present_frame(const uint16_t *cpu_staging, uint32_t src_w, uint32_t 
             uint32_t w2 = src_w << 1;
             uint32_t w4 = src_w << 2;
             /* Same asymmetric WC rule as Scale2x above, keyed on pass-2 width `w2`. */
-            int stage_wb = (simd != SIMD_LEVEL_SCALAR && (w2 & 3u) == 0u);
+            int stage_wb = (!lfb_wc || (simd != SIMD_LEVEL_SCALAR && (w2 & 3u) == 0u));
 
             for (uint32_t sy = 0u; sy < src_h; sy++) {
                 if (!g_emit_dirty[sy])

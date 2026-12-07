@@ -194,6 +194,8 @@ static uint32_t g_pf_last_op = 0;
 
 static uint8_t  g_prev_row_dirty[600];
 static uint8_t  g_cur_row_dirty[600];
+static uint32_t g_prev_row_chunks_lo[600];
+static uint32_t g_prev_row_chunks_hi[600];
 static uint32_t g_prev_cell_dirty[256]; /* 8192-bit dirty mask for text cells */
 
 /* Keep text-row scratch structs and 2 KB planar LUTs static in .bss (off JEMM386's ~4 KB
@@ -213,9 +215,14 @@ static uint16_t g_vbe_row16[800] __attribute__((aligned(8)));
 static uint32_t g_gfx_row_raw[200] __attribute__((aligned(8))); /* Up to 800 bytes/scanline for unified gfx diff/blit */
 static uint32_t g_planar_spread[256] __attribute__((aligned(32)));
 static uint32_t g_planar_pal_pair[256] __attribute__((aligned(32)));
+static uint32_t g_dac32[512] __attribute__((aligned(32))); /* [0..255]=lo, [256..511]=hi (<<16) */
+static uint8_t  g_dac_dirty[256];
+static uint16_t g_dac_dirty_cnt = 0u;
+static uint8_t  g_dac_full_dirty = 1u;
 static uint8_t  v_deact_txt[8192];
 static uint8_t  g_hw_dac_shadow[256][3];
 static uint8_t  g_hw_dac_init_done = 0u;
+static uint8_t  g_hw_dac_mirror_stale = 0u;
 static uint8_t  g_hw_dac_pend = 0u;
 static uint8_t  g_hw_dac_prev_w = 0u;
 static uint8_t  g_hw_dac_read_state = 3u;
@@ -247,6 +254,14 @@ static uint32_t g_frame_cycles = 11000000u; /* calibrated to ~16.6 ms (1/3 PIT t
 static uint64_t g_calib_tsc = 0ULL;
 static uint16_t g_calib_bda = 0u;
 static uint8_t  g_calib_have = 0u;
+static uint32_t g_pit_cycles = 0u;
+static uint32_t g_calib_prev_dt = 0u;
+static uint32_t g_vsync70_cycles = 0u;
+static uint32_t g_v70_scan_cyc = 0u;
+static uint8_t  g_tsc_calibrated = 0u;
+static uint64_t g_v70_next_tsc = 0ULL;
+static uint64_t g_v70_vb_end_tsc = 0ULL;
+static uint64_t g_v70_scan_next_tsc = 0ULL;
 
 #define VBE_MAX_ROWS 600u
 static uint32_t g_vbe_row_h1[VBE_MAX_ROWS];
@@ -406,18 +421,21 @@ static uint32_t vcpi_enable_client_vbe_lfb_wb(void) {
  * Check and clear hardware PTE P_DIRTY (0x40) bits across V86 pages
  * [start_pg, start_pg + npages) and any active VCPI client PT0, issuing `invlpg`
  * for JEMM386's own PTEs so subsequent writes re-mark P_DIRTY.
+ * Returns a bitmask of dirty pages relative to start_pg (all bits set if unknown/PM).
  */
-static int v86_consume_dirty_ptes(uint32_t start_pg, uint32_t npages) {
+static uint32_t v86_consume_dirty_ptes(uint32_t start_pg, uint32_t npages) {
+    uint32_t full_mask = (npages >= 32u) ? 0xFFFFFFFFu : ((1u << npages) - 1u);
     if (!g_v86_ptes)
-        return 1;
-    int dirty = 0;
-    for (uint32_t i = 0; i < npages; i++) {
+        return full_mask;
+    uint32_t dirty_mask = 0u;
+    for (uint32_t i = 0u; i < npages; i++) {
         uint32_t pg  = start_pg + i;
         uint32_t pte = g_v86_ptes[pg];
         if ((pte & 0x41u) == 0x41u) { /* P_PRES | P_DIRTY */
             g_v86_ptes[pg] = pte & ~0x40u;
             invlpg_addr(pg << 12);
-            dirty = 1;
+            if (i < 32u)
+                dirty_mask |= (1u << i);
         }
     }
     if (g_vcpi_in_pm || g_pm_tick_lease != 0u) {
@@ -428,7 +446,7 @@ static int v86_consume_dirty_ptes(uint32_t start_pg, uint32_t npages) {
                 g_vcpi_pt0_valid = 0u;
                 g_vcpi_in_pm = 0u;
             } else {
-                for (uint32_t i = 0; i < npages; i++) {
+                for (uint32_t i = 0u; i < npages; i++) {
                     uint32_t pg  = start_pg + i;
                     uint32_t pte = pt0[pg];
                     if ((pte & 0x41u) == 0x41u)
@@ -436,9 +454,9 @@ static int v86_consume_dirty_ptes(uint32_t start_pg, uint32_t npages) {
                 }
             }
         }
-        dirty = 1;
+        dirty_mask = full_mask;
     }
-    return dirty;
+    return dirty_mask;
 }
 
 /*
@@ -525,10 +543,29 @@ static void sanitize_s3_bios_bda(void) {
     bda_write8(0x488u, 0x09u);
 }
 
+static inline void clear_dac_dirty(void) {
+    if (g_dac_dirty_cnt != 0u) {
+        mem_zero(g_dac_dirty, sizeof(g_dac_dirty));
+        g_dac_dirty_cnt = 0u;
+    }
+    g_dac_full_dirty = 0u;
+}
+
+void vv_reset_vsync70(void) {
+    g_v70_next_tsc      = 0ULL;
+    g_v70_vb_end_tsc    = 0ULL;
+    g_v70_scan_next_tsc = 0ULL;
+}
+
 static void reset_sync_tracking(int keep_scan_timestamps) {
     uint64_t last_scan_tsc = g_vv.sync.last_scan_tsc;
     uint16_t last_scan_bda = g_vv.sync.last_scan_bda;
     mem_zero(&g_vv.sync, sizeof(g_vv.sync));
+    mem_zero(g_prev_row_chunks_lo, sizeof(g_prev_row_chunks_lo));
+    mem_zero(g_prev_row_chunks_hi, sizeof(g_prev_row_chunks_hi));
+    clear_dac_dirty();
+    g_dac_full_dirty        = 1u;
+    vv_reset_vsync70();
     g_vv.sync.vram_dirty    = 1u;
     g_vv.sync.pal_dirty     = 1u;
     g_vv.sync.force_redraw  = 1u;
@@ -549,8 +586,10 @@ static void reset_sync_tracking(int keep_scan_timestamps) {
  * VGA 6-bit DAC -> RGB565 lookup tables:
  *   `g_vv.dac565_raw[i]` caches the unmasked RGB565 color for DAC entry `i`.
  *   `g_vv.dac565[i]` applies the 0x3C6 Pel Mask (`dac565_raw[i & pel_mask]`) so
- *   scanout loops never have to mask palette indices per pixel. When `pel_mask`
- *   is 0xFF (the common case), `dac_set_entry()` updates both tables directly;
+ *   scanout loops never have to mask palette indices per pixel. `g_dac32[0..255]`
+ *   and `g_dac32[256..511]` mirror `c` and `c << 16` for 32-bit `blit_8to16_row()`.
+ *   When `pel_mask` is 0xFF (the common case), `dac_set_entry()` updates both
+ *   tables directly and marks per-index dirty flags only when RGB565 changes;
  *   when `pel_mask != 0xFF`, `pel_dirty` defers rebuilding `dac565[]` until
  *   the start of the next rendered frame.
  */
@@ -567,8 +606,12 @@ static uint16_t rgb6_to_565(uint8_t r6, uint8_t g6, uint8_t b6) {
 
 static void rebuild_pel_dac(void) {
     uint8_t mask = g_vv.regs.pel_mask;
-    for (uint32_t i = 0; i < 256u; i++)
-        g_vv.dac565[i] = g_vv.dac565_raw[i & mask];
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint16_t c = g_vv.dac565_raw[i & mask];
+        g_vv.dac565[i]    = c;
+        g_dac32[i]        = (uint32_t)c;
+        g_dac32[256u + i] = (uint32_t)c << 16;
+    }
 }
 
 static void ensure_dac_format(void) {
@@ -579,19 +622,39 @@ static void ensure_dac_format(void) {
         g_vv.dac565_raw[i] = rgb6_to_565(g_vv.dac[i][0], g_vv.dac[i][1], g_vv.dac[i][2]);
     rebuild_pel_dac();
     g_vv.sync.pal_dirty = 1u;
+    g_dac_full_dirty = 1u;
     g_vv.sync.force_redraw = 1u;
 }
 
-static void dac_set_entry(uint8_t idx, uint8_t r6, uint8_t g6, uint8_t b6) {
-    g_vv.dac[idx][0] = r6 & 0x3Fu;
-    g_vv.dac[idx][1] = g6 & 0x3Fu;
-    g_vv.dac[idx][2] = b6 & 0x3Fu;
+static int dac_set_entry(uint8_t idx, uint8_t r6, uint8_t g6, uint8_t b6) {
+    r6 &= 0x3Fu;
+    g6 &= 0x3Fu;
+    b6 &= 0x3Fu;
+    g_vv.dac[idx][0] = r6;
+    g_vv.dac[idx][1] = g6;
+    g_vv.dac[idx][2] = b6;
     uint16_t c = rgb6_to_565(r6, g6, b6);
+    uint16_t old_raw = g_vv.dac565_raw[idx];
     g_vv.dac565_raw[idx] = c;
-    if (g_vv.regs.pel_mask == 0xFFu)
-        g_vv.dac565[idx] = c;
-    else
+    if (g_vv.regs.pel_mask == 0xFFu) {
+        if (g_vv.dac565[idx] != c) {
+            g_vv.dac565[idx]    = c;
+            g_dac32[idx]        = (uint32_t)c;
+            g_dac32[256u + idx] = (uint32_t)c << 16;
+            if (!g_dac_dirty[idx]) {
+                g_dac_dirty[idx] = 1u;
+                g_dac_dirty_cnt++;
+            }
+            return 1;
+        }
+        return 0;
+    }
+    if (old_raw != c) {
         g_vv.sync.pel_dirty = 1u;
+        g_dac_full_dirty = 1u;
+        return 1;
+    }
+    return 0;
 }
 
 static void hw_mirror_dac_init(void) {
@@ -630,19 +693,27 @@ static void hw_mirror_dac_init(void) {
         g_hw_dac_read_state  = 3u;
         g_hw_dac_state_valid = 0u;
     }
-    g_hw_dac_init_done = 1u;
-    g_hw_dac_pend = 0u;
-    g_hw_dac_prev_w = 0u;
+    g_hw_dac_init_done    = 1u;
+    g_hw_dac_mirror_stale = 0u;
+    g_hw_dac_pend         = 0u;
+    g_hw_dac_prev_w       = 0u;
+}
+
+static inline void maybe_mirror_dac_init(void) {
+    if (!g_hw_dac_init_done || g_vcpi_in_pm || g_pm_tick_lease != 0u)
+        hw_mirror_dac_init();
+    else if (hw_is_overlay_backend())
+        g_hw_dac_mirror_stale = 1u;
 }
 
 static void hw_mirror_dac_entry(uint8_t idx, uint8_t r6, uint8_t g6, uint8_t b6) {
     if (!g_vv.virt_active || !g_hw_dac_init_done || !hw_is_overlay_backend())
         return;
+    if (!g_vcpi_in_pm && g_pm_tick_lease == 0u) {
+        g_hw_dac_mirror_stale = 1u;
+        return;
+    }
     if (idx == 0u && hw_primary_uses_dac()) {
-        if (g_hw_dac_shadow[0][0] == 0u &&
-            g_hw_dac_shadow[0][1] == 0u &&
-            g_hw_dac_shadow[0][2] == 0u)
-            return;
         r6 = 0u;
         g6 = 0u;
         b6 = 0u;
@@ -651,6 +722,10 @@ static void hw_mirror_dac_entry(uint8_t idx, uint8_t r6, uint8_t g6, uint8_t b6)
         g6 &= 0x3Fu;
         b6 &= 0x3Fu;
     }
+    if (g_hw_dac_shadow[idx][0] == r6 &&
+        g_hw_dac_shadow[idx][1] == g6 &&
+        g_hw_dac_shadow[idx][2] == b6)
+        return;
     g_hw_dac_shadow[idx][0] = r6;
     g_hw_dac_shadow[idx][1] = g6;
     g_hw_dac_shadow[idx][2] = b6;
@@ -664,15 +739,16 @@ static void hw_mirror_dac_entry(uint8_t idx, uint8_t r6, uint8_t g6, uint8_t b6)
 static void sync_hw_dac_from_pm(void) {
     if (!g_vv.virt_active || !g_hw_dac_init_done)
         return;
+    if (!g_vcpi_in_pm && g_pm_tick_lease == 0u) {
+        g_hw_dac_pend = 0u;
+        return;
+    }
     if (g_hw_dac_state_valid) {
         /* O(1) skip while physical DAC remains in probed Read Mode */
         if ((inb_hw(0x3C7u) & 0x03u) == g_hw_dac_read_state) {
             g_hw_dac_pend = 0u;
             return;
         }
-    } else if (!g_vcpi_in_pm && g_pm_tick_lease == 0u) {
-        g_hw_dac_pend = 0u;
-        return;
     }
     /* Anti-tear: wait until non-zero 0x3C8 write index stabilizes across at most two IRQ samples */
     uint8_t cur_w = inb_hw(0x3C8u);
@@ -695,8 +771,8 @@ static void sync_hw_dac_from_pm(void) {
             g_hw_dac_shadow[i][0] = r6;
             g_hw_dac_shadow[i][1] = g6;
             g_hw_dac_shadow[i][2] = b6;
-            dac_set_entry((uint8_t)i, r6, g6, b6);
-            changed = 1;
+            if (dac_set_entry((uint8_t)i, r6, g6, b6))
+                changed = 1;
         }
     }
     outb_hw(0x3C7u, 0u);
@@ -709,6 +785,7 @@ static void sync_hw_dac_from_pm(void) {
 
 static void dac_sum_grayscale(uint8_t start_idx, uint16_t count) {
     uint16_t cnt = (count > 256u) ? 256u : count;
+    int changed = 0;
     for (uint16_t i = 0; i < cnt; i++) {
         uint8_t idx = (uint8_t)((start_idx + i) & 0xFFu);
         uint32_t r = g_vv.dac[idx][0];
@@ -716,13 +793,17 @@ static void dac_sum_grayscale(uint8_t start_idx, uint16_t count) {
         uint32_t b = g_vv.dac[idx][2];
         uint8_t gray = (uint8_t)((77u * r + 151u * g + 28u * b + 128u) >> 8);
         if (gray > 63u) gray = 63u;
-        dac_set_entry(idx, gray, gray, gray);
+        if (dac_set_entry(idx, gray, gray, gray))
+            changed = 1;
     }
-    g_vv.sync.pal_dirty = 1u;
+    if (changed)
+        g_vv.sync.pal_dirty = 1u;
 }
 
 static void init_default_dac(int dac_mode) {
     g_vv.dac_inited = 1u;
+    g_vv.sync.pal_dirty = 1u;
+    g_dac_full_dirty = 1u;
     if (dac_mode == 2) {
         /* IBM VGA Mode 07h monochrome 64-entry DAC: bits 4:3 = (intensity, video) */
         for (uint32_t i = 0; i < 64u; i++) {
@@ -1108,6 +1189,7 @@ static void sync_geom_and_mapping(void) {
     if (is_cga && prev_mode != g_vv.regs.mode) {
         sync_cga_ac_palette();
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
     }
 
     uint8_t fast_c4 = is_fast_chain4() ? 1u : 0u;
@@ -1148,6 +1230,7 @@ static void sync_geom_and_mapping(void) {
         g_vv.was_gfx = now_gfx;
         g_vv.sync.force_redraw = 1u;
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         g_vv.other_buf_stale = 1u;
     }
 
@@ -1519,7 +1602,7 @@ static void set_virtual_mode(uint8_t raw_al) {
 
     g_vv.other_buf_stale = 1u;
     sync_geom_and_mapping();
-    hw_mirror_dac_init();
+    maybe_mirror_dac_init();
 }
 
 static void set_virtual_vbe_mode(const struct VbeVirtModeInfo *vm, int no_clear) {
@@ -1602,7 +1685,7 @@ static void set_virtual_vbe_mode(const struct VbeVirtModeInfo *vm, int no_clear)
     g_vv.other_buf_stale = 1u;
     clear_hw_overlay_buffers(vm->w, vm->h);
     configure_active_scaler(0);
-    hw_mirror_dac_init();
+    maybe_mirror_dac_init();
 }
 
 /* --- Scanout Rendering to `g_lfb + 0x200000` / `0x300000` (RGB565 double-buffered) --- */
@@ -1737,12 +1820,13 @@ static int render_text_mode(uint32_t src_w, uint32_t src_h, uint16_t *render_dst
     uint8_t  blink_attr  = (g_vv.regs.ac[0x10] & 0x08u) ? 1u : 0u;
 
     uint32_t txt_off = text_buf_offset();
-    int pte_dirty = v86_consume_dirty_ptes((txt_off == 0u) ? 0xB0u : 0xB8u, 8u);
+    uint32_t pte_dirty_mask = v86_consume_dirty_ptes((txt_off == 0u) ? 0xB0u : 0xB8u, 8u);
 
     const volatile uint16_t *vtxt = (const volatile uint16_t *)(g_lin_b000 + txt_off);
     uint16_t *prev = (uint16_t *)g_prev_vram;
     volatile uint16_t *dst = (volatile uint16_t *)render_dst;
-    uint32_t dst_stride16 = scaler_is_hw_direct() ? (scaler_get_s2_pitch() >> 1) : src_w;
+    int hw_direct = scaler_is_hw_direct() ? 1 : 0;
+    uint32_t dst_stride16 = hw_direct ? (scaler_get_s2_pitch() >> 1) : src_w;
     if (dst_stride16 < src_w)
         dst_stride16 = src_w;
 
@@ -1759,7 +1843,7 @@ static int render_text_mode(uint32_t src_w, uint32_t src_h, uint16_t *render_dst
 
     /* O(1) idle skip when neither Ring-0 BIOS nor V86 PTEs touched text VRAM */
     if (!any_full && !cur_changed && !blink_cell_flip &&
-        !g_vv.sync.vram_dirty && !pte_dirty) {
+        !g_vv.sync.vram_dirty && pte_dirty_mask == 0u) {
         return 0;
     }
 
@@ -1850,7 +1934,8 @@ static int render_text_mode(uint32_t src_w, uint32_t src_h, uint16_t *render_dst
                 uint32_t sy = r * ch + y - (uint32_t)preset;
                 if (sy >= src_h)
                     continue;
-                g_cur_row_dirty[sy] = 1u;
+                if (!hw_direct)
+                    g_cur_row_dirty[sy] = 1u;
                 volatile uint32_t *row_d32 = (volatile uint32_t *)(dst + sy * dst_stride16);
                 uint32_t g_byte = (y << 2) + 2u;
                 int row_has_cur = (any_cur != 0u) && (y >= c_start && y <= c_end);
@@ -2001,6 +2086,7 @@ static int render_text_mode(uint32_t src_w, uint32_t src_h, uint16_t *render_dst
     g_vv.sync.vram_dirty    = 0u;
     g_vv.sync.force_redraw  = 0u;
     g_vv.sync.pal_dirty     = 0u;
+    clear_dac_dirty();
     return 1;
 }
 
@@ -2108,40 +2194,37 @@ static const uint32_t *fetch_gfx_row_raw(enum gfx_kind kind, uint32_t y, uint32_
     return scratch32;
 }
 
-static void emit_gfx_row_565(enum gfx_kind kind, volatile uint32_t *out32,
-                             const uint32_t *raw32, uint32_t src_w, const uint16_t pal16[16]) {
-    const uint8_t *line = (const uint8_t *)raw32;
+static void emit_gfx_span_565(enum gfx_kind kind, volatile uint32_t *row_dst32,
+                              const uint32_t *raw32, uint32_t x0, uint32_t x1,
+                              const uint16_t pal16[16]) {
+    uint32_t span_w = x1 - x0;
+    volatile uint32_t *out32 = row_dst32 + (x0 >> 1);
 
     if (kind == GFX_CHAIN4_256 || kind == GFX_MODEX_256) {
-        const uint16_t *dac = g_vv.dac565;
-        uint32_t quads = src_w >> 2;
-        for (uint32_t q = 0u; q < quads; q++, out32 += 2u) {
-            uint32_t p = raw32[q];
-            uint32_t c0 = dac[p & 0xFFu];
-            uint32_t c1 = dac[(p >> 8) & 0xFFu];
-            uint32_t c2 = dac[(p >> 16) & 0xFFu];
-            uint32_t c3 = dac[p >> 24];
-            out32[0] = c0 | (c1 << 16);
-            out32[1] = c2 | (c3 << 16);
+        const uint32_t *src32 = raw32 + (x0 >> 2);
+        uint32_t quads = span_w >> 2;
+        if (quads > 0u) {
+            blit_8to16_row((uint32_t *)(uintptr_t)out32, src32, g_dac32, quads);
+            out32 += (quads << 1);
         }
-        if (src_w & 2u) {
+        if (span_w & 2u) {
+            const uint8_t *line = (const uint8_t *)src32;
             uint32_t tail = quads << 2;
-            uint32_t c0 = dac[line[tail]];
-            uint32_t c1 = dac[line[tail + 1u]];
-            out32[0] = c0 | (c1 << 16);
+            out32[0] = g_dac32[line[tail]] | g_dac32[256u + line[tail + 1u]];
         }
         return;
     }
 
     if (kind == GFX_CGA_1BPP) {
         /* Branchless 2-bit pair LUT avoids 8 conditional branches/byte on -march=i586. */
+        const uint8_t *line = (const uint8_t *)raw32;
         uint32_t bg = pal16[0], fg = pal16[1];
         uint32_t pair[4];
         pair[0] = bg | (bg << 16);
         pair[1] = bg | (fg << 16);
         pair[2] = fg | (bg << 16);
         pair[3] = fg | (fg << 16);
-        uint32_t bx_lim = src_w >> 3;
+        uint32_t bx_lim = span_w >> 3;
         if (bx_lim > 80u) bx_lim = 80u;
         for (uint32_t bx = 0; bx < bx_lim; bx++, out32 += 4u) {
             uint32_t b = line[bx];
@@ -2154,7 +2237,8 @@ static void emit_gfx_row_565(enum gfx_kind kind, volatile uint32_t *out32,
     }
 
     if (kind == GFX_CGA_2BPP) {
-        uint32_t bx_lim = src_w >> 2;
+        const uint8_t *line = (const uint8_t *)raw32;
+        uint32_t bx_lim = span_w >> 2;
         if (bx_lim > 80u) bx_lim = 80u;
         for (uint32_t bx = 0; bx < bx_lim; bx++) {
             uint8_t b = line[bx];
@@ -2168,11 +2252,13 @@ static void emit_gfx_row_565(enum gfx_kind kind, volatile uint32_t *out32,
        Bit-by-bit transposition compiled to 192 i586 insns/8 px with P6 partial-register stalls
        and stack spills (~8-9 ms on 640x480 12h); these 2 KB L1 LUTs drop the loop to 36 insns
        with zero branches or FPU/MMX state overhead, pushing 12h to WC bus speed on all backends. */
-    uint32_t cols8 = src_w >> 3;
+    uint32_t bx0   = x0 >> 3;
+    uint32_t cols8 = span_w >> 3;
+    const uint32_t *src32 = raw32 + bx0;
     const uint32_t *spread = g_planar_spread;
     const uint32_t *pal_pair = g_planar_pal_pair;
     for (uint32_t bx = 0; bx < cols8; bx++, out32 += 4u) {
-        uint32_t p4 = raw32[bx];
+        uint32_t p4 = src32[bx];
         uint32_t pix8 =  spread[p4 & 0xFFu]
                       | (spread[(p4 >> 8) & 0xFFu] << 1)
                       | (spread[(p4 >> 16) & 0xFFu] << 2)
@@ -2184,8 +2270,48 @@ static void emit_gfx_row_565(enum gfx_kind kind, volatile uint32_t *out32,
     }
 }
 
+static void emit_gfx_chunk_runs(enum gfx_kind kind, volatile uint32_t *row_dst32,
+                                const uint32_t *raw32, uint32_t src_w,
+                                const uint16_t pal16[16],
+                                uint32_t emit_lo, uint32_t emit_hi,
+                                uint32_t full_lo, uint32_t full_hi,
+                                uint32_t nchunks, uint32_t px_shift) {
+    if (emit_lo == full_lo && emit_hi == full_hi) {
+        emit_gfx_span_565(kind, row_dst32, raw32, 0u, src_w, pal16);
+        return;
+    }
+    uint32_t c = 0u;
+    while (c < nchunks) {
+        uint32_t word = (c < 32u) ? (emit_lo >> c) : (emit_hi >> (c - 32u));
+        if (word == 0u) {
+            if (c < 32u) {
+                c = 32u;
+                continue;
+            }
+            break;
+        }
+        uint32_t tz;
+        __asm__("bsfl %1, %0" : "=r"(tz) : "rm"(word));
+        c += tz;
+        if (c >= nchunks)
+            break;
+        uint32_t c0 = c;
+        while (c < nchunks) {
+            uint32_t cur_bit = (c < 32u) ? (emit_lo & (1u << c)) : (emit_hi & (1u << (c - 32u)));
+            if (!cur_bit)
+                break;
+            c++;
+        }
+        uint32_t x0 = c0 << px_shift;
+        uint32_t x1 = c << px_shift;
+        if (x1 > src_w)
+            x1 = src_w;
+        emit_gfx_span_565(kind, row_dst32, raw32, x0, x1, pal16);
+    }
+}
+
 static int render_gfx_mode(enum gfx_kind kind, uint32_t src_w, uint32_t src_h,
-                           uint16_t *render_dst, int need_backfill) {
+                           uint16_t *render_dst, int need_backfill, int *out_was_full) {
     uint32_t render_h = (kind <= GFX_CGA_1BPP && src_h > 200u) ? 200u : src_h;
     uint32_t start = 0u, split_y = src_h, pel = 0u, stride = 80u;
     uint8_t  pan_compat = (g_vv.regs.ac[0x10] & 0x20u) ? 1u : 0u;
@@ -2210,16 +2336,26 @@ static int render_gfx_mode(enum gfx_kind kind, uint32_t src_w, uint32_t src_h,
         if (stride == 0u) stride = src_w >> 3;
     }
 
-    int any_full = g_vv.sync.force_redraw || g_vv.sync.pal_dirty;
+    uint32_t row_bytes_est = (kind == GFX_PLANAR_16) ? (src_w >> 1)
+                           : ((kind <= GFX_CGA_1BPP) ? 80u : src_w);
+    int subrow_ok = (kind >= GFX_CHAIN4_256 && src_w <= 800u && (src_w & 3u) == 0u &&
+                     render_h <= 600u && (render_h * row_bytes_est) <= 163840u) ? 1 : 0;
 
-    int pte_dirty = 0;
+    int pal_partial = (subrow_ok && g_vv.sync.pal_dirty && !g_vv.sync.force_redraw &&
+                       !g_dac_full_dirty && g_dac_dirty_cnt > 0u && g_dac_dirty_cnt <= 48u &&
+                       (kind == GFX_CHAIN4_256 || kind == GFX_MODEX_256)) ? 1 : 0;
+    int any_full = (g_vv.sync.force_redraw || (g_vv.sync.pal_dirty && !pal_partial)) ? 1 : 0;
+    if (out_was_full)
+        *out_was_full = any_full;
+
+    uint32_t pte_dirty_mask = 0u;
     if (kind == GFX_CHAIN4_256)
-        pte_dirty = v86_consume_dirty_ptes(0xA0u, 16u);
+        pte_dirty_mask = v86_consume_dirty_ptes(0xA0u, 16u);
     else if (kind == GFX_CGA_2BPP || kind == GFX_CGA_1BPP)
-        pte_dirty = v86_consume_dirty_ptes(0xB8u, 8u);
+        pte_dirty_mask = v86_consume_dirty_ptes(0xB8u, 8u);
 
     /* O(1) idle skip across all graphics modes (#PF vram_dirty for planar, PTE P_DIRTY for linear) */
-    if (!any_full && !g_vv.sync.vram_dirty && !pte_dirty &&
+    if (!any_full && !pal_partial && !g_vv.sync.vram_dirty && pte_dirty_mask == 0u &&
         (uint16_t)start == g_vv.sync.prev_start_ad &&
         (uint8_t)pel == g_vv.sync.prev_pel &&
         split_y == g_vv.sync.prev_split_y &&
@@ -2240,59 +2376,300 @@ static int render_gfx_mode(enum gfx_kind kind, uint32_t src_w, uint32_t src_h,
         }
     }
 
+    int hw_direct = scaler_is_hw_direct() ? 1 : 0;
     volatile uint32_t *dst32 = (volatile uint32_t *)render_dst;
-    uint32_t dst_stride32 = scaler_is_hw_direct() ? (scaler_get_s2_pitch() >> 2) : (src_w >> 1);
+    uint32_t dst_stride32 = hw_direct ? (scaler_get_s2_pitch() >> 2) : (src_w >> 1);
     if (dst_stride32 < (src_w >> 1))
         dst_stride32 = src_w >> 1;
     int draw_all = any_full || (need_backfill && g_vv.other_buf_stale);
     int found_chg = any_full;
     int all_cached = 1;
 
-    for (uint32_t y = 0; y < render_h; y++) {
-        uint32_t row_dwords = 0u;
-        const uint32_t *raw32 = fetch_gfx_row_raw(kind, y, src_w, start, stride,
-                                                  split_y, pel, pan_compat,
-                                                  g_gfx_row_raw, &row_dwords);
-        uint32_t row_bytes = row_dwords << 2;
-        uint32_t cache_off = y * row_bytes;
-        int can_cache = ((cache_off + row_bytes) <= 163840u);
-        uint32_t *prow = can_cache ? (uint32_t *)(g_prev_vram + cache_off) : 0;
+    if (subrow_ok) {
+        uint32_t row_dwords = (kind == GFX_PLANAR_16) ? (src_w >> 3) : (src_w >> 2);
+        uint32_t row_bytes  = row_dwords << 2;
+        uint32_t px_shift   = (kind == GFX_PLANAR_16) ? 5u : 4u;
+        uint32_t nchunks    = (row_dwords + 3u) >> 2;
+        uint32_t full_lo    = (nchunks >= 32u) ? 0xFFFFFFFFu : ((1u << nchunks) - 1u);
+        uint32_t full_hi    = (nchunks > 32u) ? ((nchunks >= 64u) ? 0xFFFFFFFFu : ((1u << (nchunks - 32u)) - 1u)) : 0u;
+        uint32_t base_off   = (kind == GFX_CHAIN4_256) ? ((start << 2) & 0xFFFFu) : 0u;
+        int use_page_skip   = (kind == GFX_CHAIN4_256 && !any_full && !pal_partial &&
+                               !g_vv.sync.vram_dirty && pte_dirty_mask != 0xFFFFu &&
+                               pel == 0u &&
+                               (uint16_t)start == g_vv.sync.prev_start_ad &&
+                               (uint8_t)pel == g_vv.sync.prev_pel &&
+                               split_y == g_vv.sync.prev_split_y &&
+                               stride == g_vv.sync.prev_stride) ? 1 : 0;
+        int subrow_chunks   = (pal_partial || (hw_direct && !hw_is_lfb_wc())) ? 1 : 0;
 
-        int row_chg = any_full || !can_cache;
-        if (!row_chg) {
-            for (uint32_t i = 0; i < row_dwords; i++) {
-                if (raw32[i] != prow[i]) { row_chg = 1; break; }
-            }
-        }
+        for (uint32_t y = 0; y < render_h; y++) {
+            uint32_t cache_off = y * row_bytes;
+            uint32_t *prow = (uint32_t *)(g_prev_vram + cache_off);
 
-        if (!found_chg) {
-            if (!row_chg)
+            if (any_full) {
+                uint32_t dummy_dw = 0u;
+                const uint32_t *raw32 = fetch_gfx_row_raw(kind, y, src_w, start, stride,
+                                                          split_y, pel, pan_compat,
+                                                          g_gfx_row_raw, &dummy_dw);
+                for (uint32_t i = 0; i < row_dwords; i++)
+                    prow[i] = raw32[i];
+                if (!hw_direct)
+                    g_cur_row_dirty[y] = 1u;
+                emit_gfx_span_565(kind, dst32 + y * dst_stride32, raw32, 0u, src_w, pal16);
+                g_prev_row_chunks_lo[y] = 0u;
+                g_prev_row_chunks_hi[y] = 0u;
+                g_prev_row_dirty[y]     = 0u;
                 continue;
-            found_chg = 1;
-            /* Every row b < y had row_chg == 0 (hence can_cache == 1 and prow_b == raw_b),
-               so emit directly from g_prev_vram without clobbering raw32 in g_gfx_row_raw. */
-            if (need_backfill) {
-                for (uint32_t b = 0; b < y; b++) {
-                    if (draw_all || g_prev_row_dirty[b]) {
-                        const uint32_t *braw = (const uint32_t *)(g_prev_vram + b * row_bytes);
-                        emit_gfx_row_565(kind, dst32 + b * dst_stride32, braw, src_w, pal16);
+            }
+
+            if (use_page_skip) {
+                uint32_t roff = (y < split_y)
+                              ? ((base_off + y * stride) & 0xFFFFu)
+                              : (((y - split_y) * stride) & 0xFFFFu);
+                if ((roff + src_w) <= 65536u) {
+                    uint32_t row_pg_mask = (1u << (roff >> 12)) | (1u << ((roff + src_w - 1u) >> 12));
+                    if ((pte_dirty_mask & row_pg_mask) == 0u) {
+                        if (found_chg) {
+                            uint32_t pl = need_backfill ? g_prev_row_chunks_lo[y] : 0u;
+                            uint32_t ph = need_backfill ? g_prev_row_chunks_hi[y] : 0u;
+                            if (draw_all) {
+                                emit_gfx_span_565(kind, dst32 + y * dst_stride32, prow,
+                                                  0u, src_w, pal16);
+                            } else if ((pl | ph) != 0u) {
+                                emit_gfx_chunk_runs(kind, dst32 + y * dst_stride32, prow, src_w,
+                                                    pal16, pl, ph, full_lo, full_hi, nchunks, px_shift);
+                            }
+                            g_prev_row_chunks_lo[y] = 0u;
+                            g_prev_row_chunks_hi[y] = 0u;
+                            g_prev_row_dirty[y]     = 0u;
+                        }
+                        continue;
                     }
-                    g_prev_row_dirty[b] = 0u;
                 }
             }
-        }
 
-        if (prow && row_chg) {
-            for (uint32_t i = 0; i < row_dwords; i++)
-                prow[i] = raw32[i];
+            uint32_t dummy_dw = 0u;
+            const uint32_t *raw32 = fetch_gfx_row_raw(kind, y, src_w, start, stride,
+                                                      split_y, pel, pan_compat,
+                                                      g_gfx_row_raw, &dummy_dw);
+            uint32_t first_diff = 0u;
+            if (!pal_partial) {
+                while (first_diff < row_dwords && raw32[first_diff] == prow[first_diff])
+                    first_diff++;
+                if (first_diff == row_dwords) {
+                    if (found_chg) {
+                        uint32_t pl = need_backfill ? g_prev_row_chunks_lo[y] : 0u;
+                        uint32_t ph = need_backfill ? g_prev_row_chunks_hi[y] : 0u;
+                        if (draw_all) {
+                            emit_gfx_span_565(kind, dst32 + y * dst_stride32, prow,
+                                              0u, src_w, pal16);
+                        } else if ((pl | ph) != 0u) {
+                            emit_gfx_chunk_runs(kind, dst32 + y * dst_stride32, prow, src_w,
+                                                pal16, pl, ph, full_lo, full_hi, nchunks, px_shift);
+                        }
+                        g_prev_row_chunks_lo[y] = 0u;
+                        g_prev_row_chunks_hi[y] = 0u;
+                        g_prev_row_dirty[y]     = 0u;
+                    }
+                    continue;
+                }
+            }
+
+            uint32_t cur_lo = 0u, cur_hi = 0u;
+            if (!pal_partial) {
+                if (!subrow_chunks) {
+                    for (uint32_t k = first_diff; k < row_dwords; k++)
+                        prow[k] = raw32[k];
+                    cur_lo = full_lo;
+                    cur_hi = full_hi;
+                } else {
+                    uint32_t c   = first_diff >> 2;
+                    uint32_t dw  = c << 2;
+                    uint32_t bit = 1u << (c & 31u);
+                    while (dw + 4u <= row_dwords) {
+                        uint32_t r0 = raw32[dw];
+                        uint32_t r1 = raw32[dw + 1u];
+                        uint32_t r2 = raw32[dw + 2u];
+                        uint32_t r3 = raw32[dw + 3u];
+                        if (((r0 ^ prow[dw]) | (r1 ^ prow[dw + 1u]) |
+                             (r2 ^ prow[dw + 2u]) | (r3 ^ prow[dw + 3u])) != 0u) {
+                            prow[dw]      = r0;
+                            prow[dw + 1u] = r1;
+                            prow[dw + 2u] = r2;
+                            prow[dw + 3u] = r3;
+                            if (c < 32u) cur_lo |= bit;
+                            else         cur_hi |= bit;
+                        }
+                        dw += 4u;
+                        c++;
+                        bit <<= 1;
+                        if (bit == 0u)
+                            bit = 1u;
+                    }
+                    if (dw < row_dwords) {
+                        int chg = 0;
+                        for (uint32_t k = dw; k < row_dwords; k++) {
+                            if (raw32[k] != prow[k]) { chg = 1; break; }
+                        }
+                        if (chg) {
+                            for (uint32_t k = dw; k < row_dwords; k++)
+                                prow[k] = raw32[k];
+                            if (c < 32u) cur_lo |= bit;
+                            else         cur_hi |= bit;
+                        }
+                    }
+                }
+            } else {
+                uint32_t c   = 0u;
+                uint32_t dw  = 0u;
+                uint32_t bit = 1u;
+                while (dw + 4u <= row_dwords) {
+                    uint32_t r0 = raw32[dw];
+                    uint32_t r1 = raw32[dw + 1u];
+                    uint32_t r2 = raw32[dw + 2u];
+                    uint32_t r3 = raw32[dw + 3u];
+                    int chg = 0;
+                    if (((r0 ^ prow[dw]) | (r1 ^ prow[dw + 1u]) |
+                         (r2 ^ prow[dw + 2u]) | (r3 ^ prow[dw + 3u])) != 0u) {
+                        prow[dw]      = r0;
+                        prow[dw + 1u] = r1;
+                        prow[dw + 2u] = r2;
+                        prow[dw + 3u] = r3;
+                        chg = 1;
+                    } else {
+                        const uint8_t *p8 = (const uint8_t *)&raw32[dw];
+                        uint8_t hit = g_dac_dirty[p8[0]]  | g_dac_dirty[p8[1]]
+                                    | g_dac_dirty[p8[2]]  | g_dac_dirty[p8[3]]
+                                    | g_dac_dirty[p8[4]]  | g_dac_dirty[p8[5]]
+                                    | g_dac_dirty[p8[6]]  | g_dac_dirty[p8[7]]
+                                    | g_dac_dirty[p8[8]]  | g_dac_dirty[p8[9]]
+                                    | g_dac_dirty[p8[10]] | g_dac_dirty[p8[11]]
+                                    | g_dac_dirty[p8[12]] | g_dac_dirty[p8[13]]
+                                    | g_dac_dirty[p8[14]] | g_dac_dirty[p8[15]];
+                        if (hit != 0u)
+                            chg = 1;
+                    }
+                    if (chg) {
+                        if (c < 32u) cur_lo |= bit;
+                        else         cur_hi |= bit;
+                    }
+                    dw += 4u;
+                    c++;
+                    bit <<= 1;
+                    if (bit == 0u)
+                        bit = 1u;
+                }
+                if (dw < row_dwords) {
+                    int chg = 0;
+                    for (uint32_t k = dw; k < row_dwords; k++) {
+                        if (raw32[k] != prow[k]) { chg = 1; break; }
+                    }
+                    if (chg) {
+                        for (uint32_t k = dw; k < row_dwords; k++)
+                            prow[k] = raw32[k];
+                    } else {
+                        const uint8_t *p8 = (const uint8_t *)&raw32[dw];
+                        uint32_t nb = (row_dwords - dw) << 2;
+                        uint8_t hit = 0u;
+                        for (uint32_t bi = 0u; bi < nb; bi++)
+                            hit |= g_dac_dirty[p8[bi]];
+                        if (hit != 0u)
+                            chg = 1;
+                    }
+                    if (chg) {
+                        if (c < 32u) cur_lo |= bit;
+                        else         cur_hi |= bit;
+                    }
+                }
+            }
+
+            int row_chg = ((cur_lo | cur_hi) != 0u) ? 1 : 0;
+            if (!found_chg) {
+                if (!row_chg)
+                    continue;
+                found_chg = 1;
+                if (need_backfill) {
+                    for (uint32_t b = 0u; b < y; b++) {
+                        const uint32_t *braw = (const uint32_t *)(g_prev_vram + b * row_bytes);
+                        uint32_t pl = g_prev_row_chunks_lo[b];
+                        uint32_t ph = g_prev_row_chunks_hi[b];
+                        if (draw_all) {
+                            emit_gfx_span_565(kind, dst32 + b * dst_stride32, braw,
+                                              0u, src_w, pal16);
+                        } else if ((pl | ph) != 0u) {
+                            emit_gfx_chunk_runs(kind, dst32 + b * dst_stride32, braw, src_w,
+                                                pal16, pl, ph, full_lo, full_hi, nchunks, px_shift);
+                        }
+                        g_prev_row_chunks_lo[b] = 0u;
+                        g_prev_row_chunks_hi[b] = 0u;
+                        g_prev_row_dirty[b]     = 0u;
+                    }
+                }
+            }
+
+            if (row_chg && !hw_direct)
+                g_cur_row_dirty[y] = 1u;
+
+            if (draw_all) {
+                emit_gfx_span_565(kind, dst32 + y * dst_stride32, raw32, 0u, src_w, pal16);
+            } else {
+                uint32_t emit_lo = cur_lo | (need_backfill ? g_prev_row_chunks_lo[y] : 0u);
+                uint32_t emit_hi = cur_hi | (need_backfill ? g_prev_row_chunks_hi[y] : 0u);
+                if ((emit_lo | emit_hi) != 0u) {
+                    emit_gfx_chunk_runs(kind, dst32 + y * dst_stride32, raw32, src_w,
+                                        pal16, emit_lo, emit_hi, full_lo, full_hi, nchunks, px_shift);
+                }
+            }
+            g_prev_row_chunks_lo[y] = need_backfill ? cur_lo : 0u;
+            g_prev_row_chunks_hi[y] = need_backfill ? cur_hi : 0u;
+            g_prev_row_dirty[y]     = (need_backfill && row_chg) ? 1u : 0u;
         }
-        if (row_chg)
-            g_cur_row_dirty[y] = 1u;
-        if (draw_all || row_chg || (need_backfill && g_prev_row_dirty[y]))
-            emit_gfx_row_565(kind, dst32 + y * dst_stride32, raw32, src_w, pal16);
-        g_prev_row_dirty[y] = (need_backfill && row_chg) ? 1u : 0u;
-        if (!can_cache)
-            all_cached = 0;
+    } else {
+        for (uint32_t y = 0; y < render_h; y++) {
+            uint32_t row_dwords = 0u;
+            const uint32_t *raw32 = fetch_gfx_row_raw(kind, y, src_w, start, stride,
+                                                      split_y, pel, pan_compat,
+                                                      g_gfx_row_raw, &row_dwords);
+            uint32_t row_bytes = row_dwords << 2;
+            uint32_t cache_off = y * row_bytes;
+            int can_cache = ((cache_off + row_bytes) <= 163840u);
+            uint32_t *prow = can_cache ? (uint32_t *)(g_prev_vram + cache_off) : 0;
+
+            int row_chg = any_full || !can_cache;
+            if (!row_chg) {
+                for (uint32_t i = 0; i < row_dwords; i++) {
+                    if (raw32[i] != prow[i]) { row_chg = 1; break; }
+                }
+            }
+
+            if (!found_chg) {
+                if (!row_chg)
+                    continue;
+                found_chg = 1;
+                if (need_backfill) {
+                    for (uint32_t b = 0; b < y; b++) {
+                        if (draw_all || g_prev_row_dirty[b]) {
+                            const uint32_t *braw = (const uint32_t *)(g_prev_vram + b * row_bytes);
+                            emit_gfx_span_565(kind, dst32 + b * dst_stride32, braw, 0u, src_w, pal16);
+                        }
+                        g_prev_row_dirty[b] = 0u;
+                    }
+                }
+            }
+
+            if (prow && row_chg) {
+                for (uint32_t i = 0; i < row_dwords; i++)
+                    prow[i] = raw32[i];
+            }
+            if (row_chg && !hw_direct)
+                g_cur_row_dirty[y] = 1u;
+            if (draw_all || row_chg || (need_backfill && g_prev_row_dirty[y])) {
+                emit_gfx_span_565(kind, dst32 + y * dst_stride32, raw32, 0u, src_w, pal16);
+            }
+            g_prev_row_dirty[y] = (need_backfill && row_chg) ? 1u : 0u;
+            if (!can_cache)
+                all_cached = 0;
+        }
     }
 
     if (!found_chg) {
@@ -2301,6 +2678,10 @@ static int render_gfx_mode(enum gfx_kind kind, uint32_t src_w, uint32_t src_h,
         g_vv.sync.prev_split_y  = split_y;
         g_vv.sync.prev_stride   = stride;
         g_vv.sync.vram_dirty    = 0u;
+        if (pal_partial) {
+            g_vv.sync.pal_dirty = 0u;
+            clear_dac_dirty();
+        }
         return 0;
     }
 
@@ -2312,6 +2693,7 @@ static int render_gfx_mode(enum gfx_kind kind, uint32_t src_w, uint32_t src_h,
     g_vv.sync.vram_dirty    = 0u;
     g_vv.sync.force_redraw  = 0u;
     g_vv.sync.pal_dirty     = 0u;
+    clear_dac_dirty();
     return 1;
 }
 
@@ -2323,7 +2705,16 @@ static void vbe_hash_row(const uint32_t *raw32, uint32_t n_dwords,
                          uint32_t *out_h1, uint32_t *out_h2) {
     uint32_t h1 = 0x9E3779B9u;
     uint32_t h2 = 0x85EBCA6Bu;
-    for (uint32_t i = 0u; i < n_dwords; i++) {
+    uint32_t i = 0u;
+    for (; i + 1u < n_dwords; i += 2u) {
+        uint32_t v0 = raw32[i];
+        uint32_t v1 = raw32[i + 1u];
+        h1 = vbe_rotl32(h1, 7u) + v0;
+        h2 = vbe_rotl32(h2, 13u) ^ (v1 + i);
+        h1 = vbe_rotl32(h1, 11u) ^ (v1 ^ i);
+        h2 = vbe_rotl32(h2, 5u) + v0;
+    }
+    if (i < n_dwords) {
         uint32_t v = raw32[i];
         h1 = vbe_rotl32(h1, 7u) + v;
         h2 = vbe_rotl32(h2, 13u) ^ (v + i);
@@ -2428,16 +2819,18 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
         int pan_chg = (g_vv.vbe_disp_x != g_vbe_prev_disp_x ||
                        g_vv.vbe_disp_y != g_vbe_prev_disp_y ||
                        g_vv.vbe_pitch  != g_vbe_prev_pitch) ? 1 : 0;
+        uint8_t eff = hw_get_eff_simd_level();
         uint8_t simd_mode = 0u;
         if (!is_8bpp && (w & 3u) == 0u &&
             ((uintptr_t)dst32 & 7u) == 0u && ((dst_stride32 << 2) & 7u) == 0u) {
-            uint8_t eff = hw_get_eff_simd_level();
             if (eff >= SIMD_LEVEL_MMX2)
                 simd_mode = 2u;
             else if (eff >= SIMD_LEVEL_MMX)
                 simd_mode = 1u;
         }
+        int use_mmx_hash = (eff >= SIMD_LEVEL_MMX) ? 1 : 0;
         int fpu_saved = 0;
+        int used_nt   = 0;
 
         /* Sub-path A1: 4F07h pan/page-flip or pitch change skips shadow RAM and row hashes */
         if (pan_chg) {
@@ -2446,17 +2839,18 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
                 volatile uint32_t *ydst = dst32 + y * dst_stride32;
                 if (is_8bpp) {
                     const uint32_t *raw32 = vbe_fetch_row8(vbe_lfb, lfb_bytes, row_off, w);
-                    emit_gfx_row_565(GFX_CHAIN4_256, ydst, raw32, w, 0);
+                    emit_gfx_span_565(GFX_CHAIN4_256, ydst, raw32, 0u, w, 0);
                 } else {
                     const uint32_t *cand32 = vbe_fetch_row16(vbe_lfb, lfb_bytes, row_off, w,
                                                              need_555_to_565, need_565_to_555);
                     vbe_emit_row16_direct(ydst, cand32, w, simd_mode, &fpu_saved);
+                    if (simd_mode == 2u) used_nt = 1;
                 }
                 g_cur_row_dirty[y]  = 1u;
                 g_prev_row_dirty[y] = 0u;
             }
             if (fpu_saved)
-                simd_fpu_end(&g_vbe_simd_ctx, (simd_mode == 2u) ? 1 : 0);
+                simd_fpu_end(&g_vbe_simd_ctx, used_nt);
             g_vbe_hash_valid       = 0u;
             g_vv.other_buf_stale   = need_backfill ? 1u : 0u;
             g_vbe_prev_disp_x      = g_vv.vbe_disp_x;
@@ -2465,6 +2859,7 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
             g_vv.sync.vram_dirty   = 0u;
             g_vv.sync.force_redraw = 0u;
             g_vv.sync.pal_dirty    = 0u;
+            clear_dac_dirty();
             return 1;
         }
 
@@ -2473,6 +2868,11 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
         int draw_all  = (full_emit || (need_backfill && g_vv.other_buf_stale)) ? 1 : 0;
         int found_chg = full_emit;
 
+        if (use_mmx_hash && !fpu_saved) {
+            simd_fpu_begin(&g_vbe_simd_ctx);
+            fpu_saved = 1;
+        }
+
         for (uint32_t y = 0u; y < h; y++) {
             uint32_t row_off = base_off + y * pitch;
             const uint32_t *raw32 = is_8bpp
@@ -2480,7 +2880,10 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
                 : vbe_fetch_row16(vbe_lfb, lfb_bytes, row_off, w,
                                   need_555_to_565, need_565_to_555);
             uint32_t h1 = 0u, h2 = 0u;
-            vbe_hash_row(raw32, row_dwords, &h1, &h2);
+            if (use_mmx_hash)
+                vbe_hash_row_mmx(raw32, row_dwords, &h1, &h2);
+            else
+                vbe_hash_row(raw32, row_dwords, &h1, &h2);
             int row_chg = (full_emit || h1 != g_vbe_row_h1[y] || h2 != g_vbe_row_h2[y]) ? 1 : 0;
 
             if (!found_chg) {
@@ -2497,10 +2900,12 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
                                 : vbe_fetch_row16(vbe_lfb, lfb_bytes, boff, w,
                                                   need_555_to_565, need_565_to_555);
                             volatile uint32_t *bdst = dst32 + b * dst_stride32;
-                            if (is_8bpp)
-                                emit_gfx_row_565(GFX_CHAIN4_256, bdst, braw, w, 0);
-                            else
+                            if (is_8bpp) {
+                                emit_gfx_span_565(GFX_CHAIN4_256, bdst, braw, 0u, w, 0);
+                            } else {
                                 vbe_emit_row16_direct(bdst, braw, w, simd_mode, &fpu_saved);
+                                if (simd_mode == 2u) used_nt = 1;
+                            }
                             refetched = 1;
                         }
                         g_prev_row_dirty[b] = 0u;
@@ -2522,16 +2927,18 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
             }
             if (draw_all || row_chg || (need_backfill && g_prev_row_dirty[y])) {
                 volatile uint32_t *ydst = dst32 + y * dst_stride32;
-                if (is_8bpp)
-                    emit_gfx_row_565(GFX_CHAIN4_256, ydst, raw32, w, 0);
-                else
+                if (is_8bpp) {
+                    emit_gfx_span_565(GFX_CHAIN4_256, ydst, raw32, 0u, w, 0);
+                } else {
                     vbe_emit_row16_direct(ydst, raw32, w, simd_mode, &fpu_saved);
+                    if (simd_mode == 2u) used_nt = 1;
+                }
             }
             g_prev_row_dirty[y] = (need_backfill && row_chg) ? 1u : 0u;
         }
 
         if (fpu_saved)
-            simd_fpu_end(&g_vbe_simd_ctx, (simd_mode == 2u) ? 1 : 0);
+            simd_fpu_end(&g_vbe_simd_ctx, used_nt);
 
         if (!found_chg) {
             g_vv.sync.vram_dirty = 0u;
@@ -2546,6 +2953,7 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
         g_vv.sync.vram_dirty   = 0u;
         g_vv.sync.force_redraw = 0u;
         g_vv.sync.pal_dirty    = 0u;
+        clear_dac_dirty();
         return 1;
     }
 
@@ -2573,7 +2981,8 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
                     for (uint32_t b = 0u; b < y; b++) {
                         if (draw_all || g_prev_row_dirty[b]) {
                             const uint32_t *braw = (const uint32_t *)(g_prev_vram + b * w);
-                            emit_gfx_row_565(GFX_CHAIN4_256, dst32 + b * dst_stride32, braw, w, 0);
+                            emit_gfx_span_565(GFX_CHAIN4_256, dst32 + b * dst_stride32,
+                                              braw, 0u, w, 0);
                         }
                         g_prev_row_dirty[b] = 0u;
                     }
@@ -2585,8 +2994,10 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
                     prow[i] = raw32[i];
                 g_cur_row_dirty[y] = 1u;
             }
-            if (draw_all || row_chg || (need_backfill && g_prev_row_dirty[y]))
-                emit_gfx_row_565(GFX_CHAIN4_256, dst32 + y * dst_stride32, raw32, w, 0);
+            if (draw_all || row_chg || (need_backfill && g_prev_row_dirty[y])) {
+                emit_gfx_span_565(GFX_CHAIN4_256, dst32 + y * dst_stride32,
+                                  raw32, 0u, w, 0);
+            }
             g_prev_row_dirty[y] = (need_backfill && row_chg) ? 1u : 0u;
         }
     } else {
@@ -2648,6 +3059,7 @@ static int render_vbe_mode(uint16_t *render_dst, int need_backfill) {
     g_vv.sync.vram_dirty   = 0u;
     g_vv.sync.force_redraw = 0u;
     g_vv.sync.pal_dirty    = 0u;
+    clear_dac_dirty();
     return 1;
 }
 
@@ -2700,7 +3112,8 @@ static void render_frame_now(void) {
         g_vv.sync.pel_dirty = 0u;
     }
 
-    mem_zero(g_cur_row_dirty, g_vv.cur_src_h);
+    if (!scaler_is_hw_direct())
+        mem_zero(g_cur_row_dirty, g_vv.cur_src_h);
     int was_full = (g_vv.sync.force_redraw || g_vv.sync.pal_dirty) ? 1 : 0;
     int need_backfill = 0;
     uint16_t *render_dst = scaler_begin_frame(g_cpu_src16, g_vv.front_buf, &need_backfill);
@@ -2714,13 +3127,13 @@ static void render_frame_now(void) {
         rendered = render_text_mode(g_vv.cur_src_w, g_vv.cur_src_h, render_dst, need_backfill);
     } else if (is_cga_gfx_mode()) {
         rendered = render_gfx_mode(is_cga_mode6() ? GFX_CGA_1BPP : GFX_CGA_2BPP,
-                                   g_vv.cur_src_w, g_vv.cur_src_h, render_dst, need_backfill);
+                                   g_vv.cur_src_w, g_vv.cur_src_h, render_dst, need_backfill, &was_full);
     } else if (g_vv.regs.ac[0x10] & 0x40u) {
         rendered = render_gfx_mode(is_fast_chain4() ? GFX_CHAIN4_256 : GFX_MODEX_256,
-                                   g_vv.cur_src_w, g_vv.cur_src_h, render_dst, need_backfill);
+                                   g_vv.cur_src_w, g_vv.cur_src_h, render_dst, need_backfill, &was_full);
     } else {
         rendered = render_gfx_mode(GFX_PLANAR_16, g_vv.cur_src_w, g_vv.cur_src_h,
-                                   render_dst, need_backfill);
+                                   render_dst, need_backfill, &was_full);
     }
 
     if (rendered) {
@@ -2741,6 +3154,111 @@ static void render_frame_now(void) {
     }
 }
 
+static void calibrate_tsc_pit2(void) {
+    uint8_t p61 = inb_hw(0x61u);
+    outb_hw(0x61u, (uint8_t)(p61 & 0xFCu));
+    outb_hw(0x43u, 0xB0u);
+    outb_hw(0x42u, 0x9Cu); /* 11932 = 10.00015 ms @ 1.193182 MHz */
+    outb_hw(0x42u, 0x2Eu);
+    outb_hw(0x61u, (uint8_t)((p61 & 0xFCu) | 0x01u));
+    for (uint32_t g = 0u; g < 10000u && (inb_hw(0x61u) & 0x20u) != 0u; g++)
+        ;
+    uint64_t t0 = read_tsc();
+    uint32_t guard = 20000000u;
+    while ((inb_hw(0x61u) & 0x20u) == 0u && --guard != 0u)
+        ;
+    uint64_t t1 = read_tsc();
+    outb_hw(0x61u, p61);
+    if (guard != 0u && t1 > t0) {
+        uint64_t dt = t1 - t0;
+        if (dt >= 200000ULL && dt <= 100000000ULL) {
+            uint32_t pit = (uint32_t)((dt * 5624ULL) >> 10); /* 54.925 ms = 18.2065 Hz */
+            uint32_t fc  = (uint32_t)((dt * 1707ULL) >> 10); /* 16.670 ms = 59.99 Hz */
+            uint32_t v70 = (uint32_t)((dt * 1461ULL) >> 10); /* 14.268 ms = 70.088 Hz */
+            uint32_t s60 = fc;
+            if (fc < 1000000u) fc = 1000000u;
+            if (fc > 80000000u) fc = 80000000u;
+            if (v70 < 250000u) v70 = 250000u;
+            if (s60 < 250000u) s60 = 250000u;
+            g_pit_cycles     = pit;
+            g_frame_cycles   = fc;
+            g_vsync70_cycles = v70;
+            g_v70_scan_cyc   = s60;
+            g_tsc_calibrated = 1u;
+        }
+    }
+}
+
+static void tsc_calib_update(uint64_t now, uint16_t bda_tick) {
+    if (g_tsc_calibrated != 0u || g_vcpi_in_pm || g_pm_tick_lease != 0u)
+        return;
+    if (!g_calib_have) {
+        g_calib_bda     = bda_tick;
+        g_calib_tsc     = now;
+        g_calib_prev_dt = 0u;
+        g_calib_have    = 1u;
+        return;
+    }
+    if (bda_tick == g_calib_bda)
+        return;
+    uint16_t step = (uint16_t)(bda_tick - g_calib_bda);
+    uint64_t dt   = (now >= g_calib_tsc) ? (now - g_calib_tsc) : 0ULL;
+    g_calib_bda = bda_tick;
+    g_calib_tsc = now;
+    if (step != 1u || dt < 3500000ULL || dt > 250000000ULL) {
+        g_calib_prev_dt = 0u;
+        return;
+    }
+    uint32_t dt32 = (uint32_t)dt;
+    uint32_t prev = g_calib_prev_dt;
+    g_calib_prev_dt = dt32;
+    if (prev == 0u)
+        return;
+    uint32_t diff = (dt32 >= prev) ? (dt32 - prev) : (prev - dt32);
+    if (diff > (dt32 >> 4))
+        return;
+    uint32_t avg = (dt32 >> 1) + (prev >> 1);
+    if (g_pit_cycles == 0u || avg < g_pit_cycles) {
+        g_pit_cycles = avg;
+        uint32_t fc = (uint32_t)(((uint64_t)avg * 9ULL) >> 5);
+        if (fc < 1000000u) fc = 1000000u;
+        if (fc > 80000000u) fc = 80000000u;
+        g_frame_cycles = fc;
+        uint32_t v70 = (uint32_t)(((uint64_t)avg * 133ULL) >> 9);
+        if (v70 < 250000u) v70 = 250000u;
+        g_vsync70_cycles = v70;
+        uint32_t s60 = (uint32_t)(((uint64_t)avg * 311ULL) >> 10);
+        if (s60 < 250000u) s60 = 250000u;
+        g_v70_scan_cyc = s60;
+    }
+}
+
+static inline int vsync70_mode_active(void) {
+    return (g_cfg_vsync70 != 0u && !g_vv.vbe_active &&
+            g_pit_cycles != 0u && g_vsync70_cycles != 0u &&
+            (g_vv.cur_src_h == 200u || g_vv.cur_src_h == 400u ||
+             g_vv.cur_src_h == 350u || g_vv.cur_src_h == 344u)) ? 1 : 0;
+}
+
+static int vsync70_should_scanout(uint64_t now) {
+    uint64_t t60 = (g_v70_scan_cyc != 0u)
+                 ? (uint64_t)g_v70_scan_cyc
+                 : (((uint64_t)g_pit_cycles * 311ULL) >> 10); /* ~16.67 ms (59.99 Hz) */
+    if (t60 < 250000ULL) t60 = 250000ULL;
+    if (g_vv.sync.force_redraw) {
+        g_v70_scan_next_tsc = now + t60;
+        return 1;
+    }
+    if (g_v70_scan_next_tsc == 0ULL || now >= g_v70_scan_next_tsc) {
+        if (g_v70_scan_next_tsc == 0ULL || (now - g_v70_scan_next_tsc) > (t60 << 1))
+            g_v70_scan_next_tsc = now + t60;
+        else
+            g_v70_scan_next_tsc += t60;
+        return 1;
+    }
+    return 0;
+}
+
 /*
  * Rate-limit scanout updates so rapid port/BIOS calls do not saturate the PCI LFB:
  *   - When driven by `0x3DA`/`0x3BA` VBlank polling (`from_vsync == 1`), a 300K-cycle
@@ -2755,25 +3273,7 @@ static int maybe_scanout_throttled(int from_vsync) {
         return 0;
     uint64_t now = read_tsc();
     uint16_t bda_tick = bda_read16(0x46Cu);
-    if (!from_vsync && !g_vcpi_in_pm && g_pm_tick_lease == 0u) {
-        if (!g_calib_have) {
-            g_calib_bda  = bda_tick;
-            g_calib_tsc  = now;
-            g_calib_have = 1u;
-        } else if (bda_tick != g_calib_bda) {
-            if ((uint16_t)(bda_tick - g_calib_bda) == 1u) {
-                uint64_t dt = now - g_calib_tsc;
-                if (dt >= 6000000ULL && dt <= 240000000ULL) {
-                    uint32_t fc = (uint32_t)((dt * 9ULL) >> 5);
-                    if (fc < 2000000u) fc = 2000000u;
-                    if (fc > 80000000u) fc = 80000000u;
-                    g_frame_cycles = fc;
-                }
-            }
-            g_calib_bda = bda_tick;
-            g_calib_tsc = now;
-        }
-    }
+    tsc_calib_update(now, bda_tick);
     if (from_vsync) {
         if (!g_vv.sync.force_redraw && (now - g_vv.sync.last_vsync_tsc) < 300000ULL)
             return 0;
@@ -2788,6 +3288,7 @@ static int maybe_scanout_throttled(int from_vsync) {
     g_vv.sync.last_scan_tsc = now;
     g_vv.sync.last_scan_bda = bda_tick;
     render_frame_now();
+    g_vv.sync.last_scan_bda = bda_read16(0x46Cu);
     return 1;
 }
 
@@ -3661,10 +4162,13 @@ static void write_ac_reg(uint8_t idx, uint8_t val, int from_port) {
         return;
     uint8_t prev = g_vv.regs.ac[idx];
     g_vv.regs.ac[idx] = val;
-    if (idx < 16u || idx == 0x12u || idx == 0x14u)
+    if (idx < 16u || idx == 0x12u || idx == 0x14u) {
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
+    }
     if (idx == 0x10u && prev != val) {
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         sync_geom_and_mapping();
     } else if (idx == 0x13u) {
         if (prev != val)
@@ -3681,7 +4185,8 @@ static void write_ac_reg(uint8_t idx, uint8_t val, int from_port) {
                 g_vv.sync.disp_start = (uint16_t)(((uint16_t)g_vv.regs.crtc[0x0C] << 8) | g_vv.regs.crtc[0x0D]);
                 if (!is_text_mode()) {
                     g_vv.sync.vblank_pending = 0u;
-                    maybe_scanout_throttled(1);
+                    if (!vsync70_mode_active() || vsync70_should_scanout(read_tsc()))
+                        maybe_scanout_throttled(1);
                 }
             }
         }
@@ -3743,6 +4248,7 @@ static void vga_io_write8(uint16_t port, uint8_t val) {
             g_vv.regs.pel_mask = val;
             g_vv.sync.pel_dirty = 1u;
             g_vv.sync.pal_dirty = 1u;
+            g_dac_full_dirty = 1u;
         }
         break;
     case 0x3C7u:
@@ -3761,11 +4267,14 @@ static void vga_io_write8(uint16_t port, uint8_t val) {
         g_vv.dac[widx][wcomp] = val & 0x3Fu;
         wcomp++;
         if (wcomp >= 3u) {
-            dac_set_entry(widx, g_vv.dac[widx][0], g_vv.dac[widx][1], g_vv.dac[widx][2]);
-            hw_mirror_dac_entry(widx, g_vv.dac[widx][0], g_vv.dac[widx][1], g_vv.dac[widx][2]);
+            uint8_t r6 = g_vv.dac[widx][0];
+            uint8_t g6 = g_vv.dac[widx][1];
+            uint8_t b6 = g_vv.dac[widx][2];
+            if (dac_set_entry(widx, r6, g6, b6))
+                g_vv.sync.pal_dirty = 1u;
+            hw_mirror_dac_entry(widx, r6, g6, b6);
             wcomp = 0u;
             g_vv.regs.dac_widx++;
-            g_vv.sync.pal_dirty = 1u;
         }
         g_vv.regs.dac_wcomp = wcomp;
         break;
@@ -3840,6 +4349,7 @@ static void vga_io_write8(uint16_t port, uint8_t val) {
         if (is_cga_gfx_mode())
             sync_cga_ac_palette();
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         break;
     case 0x3BAu:
         if ((g_vv.regs.misc_out & 0x01u) == 0u)
@@ -3917,9 +4427,66 @@ static uint8_t vga_io_read8(uint16_t port) {
                 g_vv.sync.vram_dirty = 1u;
             }
         }
-        /* Physical Savage is always in color VBE 0x4117, so poll live retrace on 0x3DA */
+        if (vsync70_mode_active()) {
+            uint64_t now = read_tsc();
+            uint16_t bda_tick = bda_read16(0x46Cu);
+            if (!g_tsc_calibrated)
+                tsc_calib_update(now, bda_tick);
+            uint64_t p = (uint64_t)g_vsync70_cycles;
+            uint64_t w = p >> 5;
+            if (w < 40000ULL)
+                w = 40000ULL;
+            uint8_t vs = 0u;
+            if (g_v70_next_tsc == 0ULL) {
+                g_v70_next_tsc   = now + (p >> 2);
+                g_v70_vb_end_tsc = now;
+                vs = 0u;
+            } else if (now < g_v70_vb_end_tsc) {
+                vs = 1u;
+            } else if (now >= g_v70_next_tsc) {
+                if (g_vv.sync.prev_vsync != 0u) {
+                    vs = 0u;
+                } else {
+                    if ((now - g_v70_next_tsc) > (p * 3ULL))
+                        g_v70_next_tsc = now + p;
+                    else
+                        g_v70_next_tsc += p;
+                    g_v70_vb_end_tsc = now + w;
+                    vs = 1u;
+                }
+            }
+            uint8_t hw = vs ? 0x09u : (uint8_t)((now >> 10) & 1u);
+            if (vs && !g_vv.sync.prev_vsync) {
+                if (g_vv.sync.vblank_pending) {
+                    g_vv.sync.vblank_pending = 0u;
+                    if (vsync70_should_scanout(now))
+                        maybe_scanout_throttled(1);
+                }
+                g_vv.sync.disp_start = (uint16_t)(((uint16_t)g_vv.regs.crtc[0x0C] << 8) | g_vv.regs.crtc[0x0D]);
+                g_vv.sync.last_vsync_bda = bda_tick;
+                g_vv.sync.has_vsync_poll = 1u;
+                if (g_vv.sync.uses_pel_pan) {
+                    g_vv.sync.vblank_arm_tsc = now;
+                    g_vv.sync.vblank_pending = 1u;
+                } else if (vsync70_should_scanout(now)) {
+                    maybe_scanout_throttled(1);
+                }
+            } else if (!vs && g_vv.sync.vblank_pending) {
+                if ((now - g_vv.sync.vblank_arm_tsc) >= 1500000ULL) {
+                    g_vv.sync.vblank_pending = 0u;
+                    if (vsync70_should_scanout(now))
+                        maybe_scanout_throttled(1);
+                }
+            }
+            g_vv.sync.prev_vsync = vs;
+            return hw;
+        }
+
+        /* Physical Savage/CT_HIQV primary is locked to fixed refresh, so poll hardware 0x3DA */
         uint8_t hw = inb_hw(0x3DAu) & 0x09u;
         uint8_t vs = (hw & 0x08u) ? 1u : 0u;
+        if (!g_tsc_calibrated)
+            tsc_calib_update(read_tsc(), bda_read16(0x46Cu));
         if (vs && !g_vv.sync.prev_vsync) {
             if (g_vv.sync.vblank_pending) {
                 g_vv.sync.vblank_pending = 0u;
@@ -4418,11 +4985,13 @@ static void handle_int10_palette(struct Client_Reg_Struc *pcl) {
             g_vv.regs.ac[i] = guest_read8(es, (uint16_t)(dx + i));
         g_vv.regs.ac[0x11] = guest_read8(es, (uint16_t)(dx + 16u));
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         break;
     case 0x03u:
         if (bl) g_vv.regs.ac[0x10] |= 0x08u;
         else    g_vv.regs.ac[0x10] &= ~0x08u;
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         break;
     case 0x07u:
         pcl->Client_EBX = (pcl->Client_EBX & ~0xFF00u) | ((bl < 24u ? (uint32_t)g_vv.regs.ac[bl] : 0u) << 8);
@@ -4437,23 +5006,26 @@ static void handle_int10_palette(struct Client_Reg_Struc *pcl) {
         break;
     case 0x10u: {
         uint8_t r6 = (uint8_t)(dx >> 8), g6 = (uint8_t)(cx >> 8), b6 = (uint8_t)(cx & 0xFFu);
-        dac_set_entry(bl, r6, g6, b6);
+        if (dac_set_entry(bl, r6, g6, b6))
+            g_vv.sync.pal_dirty = 1u;
         hw_mirror_dac_entry(bl, r6, g6, b6);
-        g_vv.sync.pal_dirty = 1u;
         break;
     }
     case 0x12u: {
         uint16_t cnt = (cx > 256u) ? 256u : cx;
+        int chg = 0;
         for (uint16_t i = 0; i < cnt; i++) {
             uint8_t idx = (uint8_t)((pcl->Client_EBX + i) & 0xFFu);
             uint16_t off = (uint16_t)(dx + i * 3u);
             uint8_t r6 = guest_read8(es, off);
             uint8_t g6 = guest_read8(es, (uint16_t)(off + 1u));
             uint8_t b6 = guest_read8(es, (uint16_t)(off + 2u));
-            dac_set_entry(idx, r6, g6, b6);
+            if (dac_set_entry(idx, r6, g6, b6))
+                chg = 1;
             hw_mirror_dac_entry(idx, r6, g6, b6);
         }
-        g_vv.sync.pal_dirty = 1u;
+        if (chg)
+            g_vv.sync.pal_dirty = 1u;
         break;
     }
     case 0x15u: {
@@ -4480,6 +5052,7 @@ static void handle_int10_palette(struct Client_Reg_Struc *pcl) {
             g_vv.regs.ac[0x14] = bh & 0x0Fu;
         }
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         break;
     case 0x1Au:
         pcl->Client_EBX = (pcl->Client_EBX & ~0xFFFFu)
@@ -4489,7 +5062,7 @@ static void handle_int10_palette(struct Client_Reg_Struc *pcl) {
     case 0x1Bu:
         dac_sum_grayscale(bl, cx);
         if (g_vv.virt_active)
-            hw_mirror_dac_init();
+            maybe_mirror_dac_init();
         break;
     default:
         break;
@@ -4955,16 +5528,19 @@ static int handle_int10_vbe(struct Client_Reg_Struc *pcl) {
         uint32_t base = ((uint32_t)pcl->Client_ES << 4) + (uint16_t)(pcl->Client_EDI & 0xFFFFu);
         if (cnt > 256u) cnt = 256u;
         if (bl == 0x00u || bl == 0x80u) {
+            int chg = 0;
             for (uint16_t i = 0u; i < cnt; i++) {
                 uint8_t idx = (uint8_t)((start + i) & 0xFFu);
                 uint32_t ent = base + (uint32_t)i * 4u;
                 uint8_t b6 = lin_read8(ent + 0u) & 0x3Fu;
                 uint8_t g6 = lin_read8(ent + 1u) & 0x3Fu;
                 uint8_t r6 = lin_read8(ent + 2u) & 0x3Fu;
-                dac_set_entry(idx, r6, g6, b6);
+                if (dac_set_entry(idx, r6, g6, b6))
+                    chg = 1;
                 hw_mirror_dac_entry(idx, r6, g6, b6);
             }
-            g_vv.sync.pal_dirty = 1u;
+            if (chg)
+                g_vv.sync.pal_dirty = 1u;
             pcl->Client_EAX = (pcl->Client_EAX & ~0xFFFFu) | 0x004Fu;
             return 1;
         }
@@ -5179,6 +5755,7 @@ int vv_int10_handler(struct Client_Reg_Struc *pcl) {
         if (is_cga_gfx_mode())
             sync_cga_ac_palette();
         g_vv.sync.pal_dirty = 1u;
+        g_dac_full_dirty = 1u;
         return 1;
 
     case 0x0Cu:
@@ -5417,9 +5994,11 @@ int vv_init(void) {
 
     g_phys_vga     = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 32u, 0u);
     g_unmapped_vga = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 16u, 0u);
+    /* Place g_vram (256 KB) before g_lin_a000/b000 (128 KB) so g_prev_vram sits +128 KB mod 256 KB
+       away from both g_vram and g_lin_a000, avoiding 256 KB direct-mapped L2 conflict thrashing. */
+    g_vram         = (uint32_t *)vmm_page_reserve(PR_SYSTEM, 64u, 0u);
     g_lin_a000     = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 16u, 0u);
     g_lin_b000     = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 16u, 0u);
-    g_vram         = (uint32_t *)vmm_page_reserve(PR_SYSTEM, 64u, 0u);
     g_prev_vram    = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 120u, 0u);
     g_cpu_src16    = (uint16_t *)vmm_page_reserve(PR_SYSTEM, 240u, 0u);
     g_vcpi_pd      = (uint8_t *)vmm_page_reserve(PR_SYSTEM, 1u, 0u);
@@ -5440,9 +6019,9 @@ int vv_init(void) {
         return -3;
     }
 
-    if (!vmm_page_commit((uint32_t)g_lin_a000  >> 12, 16u,  PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
+    if (!vmm_page_commit((uint32_t)g_vram      >> 12, 64u,  PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
+        !vmm_page_commit((uint32_t)g_lin_a000  >> 12, 16u,  PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
         !vmm_page_commit((uint32_t)g_lin_b000  >> 12, 16u,  PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
-        !vmm_page_commit((uint32_t)g_vram      >> 12, 64u,  PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
         !vmm_page_commit((uint32_t)g_prev_vram >> 12, 120u, PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
         !vmm_page_commit((uint32_t)g_cpu_src16 >> 12, 240u, PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE | PC_USER) ||
         !vmm_page_commit((uint32_t)g_vcpi_pd   >> 12, 1u,   PD_FIXEDZERO, 0u, PC_FIXED | PC_WRITEABLE) ||
@@ -5465,6 +6044,7 @@ int vv_init(void) {
         g_vcpi_pd_orig_pte  = g_v86_ptes[(uint32_t)g_vcpi_pd >> 12];
         g_vcpi_pt0_orig_pte = g_v86_ptes[(uint32_t)g_vcpi_pt0 >> 12];
     }
+    calibrate_tsc_pit2();
     return 0;
 }
 
@@ -5765,6 +6345,7 @@ void vv_deactivate(struct Client_Reg_Struc *pcl, int restore_bios_mode) {
 void vv_set_lb1610_mode(void) {
     if (g_vv.virt_active && g_vv.cur_src_w && g_vv.cur_src_h) {
         configure_active_scaler(1);
+        g_vbe_hash_valid = 0u;
         g_vv.sync.force_redraw = 1u;
         render_frame_now();
     }
@@ -5800,7 +6381,7 @@ int vv_reconfigure_display(struct Client_Reg_Struc *pcl) {
                 __asm__ volatile("" ::: "memory");
                 g_vv.virt_active     = 1u;
                 configure_active_scaler(1);
-                hw_mirror_dac_init();
+                maybe_mirror_dac_init();
                 render_frame_now();
                 return 0;
             }
@@ -5817,7 +6398,7 @@ int vv_reconfigure_display(struct Client_Reg_Struc *pcl) {
         __asm__ volatile("" ::: "memory");
         g_vv.virt_active     = 1u;
         sync_geom_and_mapping();
-        hw_mirror_dac_init();
+        maybe_mirror_dac_init();
         render_frame_now();
         return 0;
     }
@@ -5949,16 +6530,23 @@ static void tick_scanout_step(void) {
     if (!g_vv.virt_active)
         return;
     g_tick_count++;
+    uint64_t now = read_tsc();
+    uint16_t bda_tick = bda_read16(0x46Cu);
+    tsc_calib_update(now, bda_tick);
     if (g_vv.sync.has_vsync_poll) {
-        uint16_t bda_tick = bda_read16(0x46Cu);
         if ((uint16_t)(bda_tick - g_vv.sync.last_vsync_bda) < 2u) {
-            if (g_vv.sync.vblank_pending && (inb_hw(0x3DAu) & 0x08u) == 0u &&
-                (read_tsc() - g_vv.sync.vblank_arm_tsc) >= 1500000ULL) {
+            int vb_done = vsync70_mode_active()
+                        ? (now >= g_v70_vb_end_tsc)
+                        : ((inb_hw(0x3DAu) & 0x08u) == 0u);
+            if (g_vv.sync.vblank_pending && vb_done &&
+                (now - g_vv.sync.vblank_arm_tsc) >= 1500000ULL) {
                 g_vv.sync.vblank_pending = 0u;
-                g_scan_in_irq = 1u;
-                if (maybe_scanout_throttled(1))
-                    g_scan_tick_cnt++;
-                g_scan_in_irq = 0u;
+                if (!vsync70_mode_active() || vsync70_should_scanout(now)) {
+                    g_scan_in_irq = 1u;
+                    if (maybe_scanout_throttled(1))
+                        g_scan_tick_cnt++;
+                    g_scan_in_irq = 0u;
+                }
             }
             return;
         }
@@ -6033,6 +6621,8 @@ void vv_on_vcpi(struct Client_Reg_Struc *pcl) {
         g_vcpi_pm_idle_ticks = 0u;
         g_vcpi_map_dirty = 1u;
         g_int08_chain_seen = 0u;
+        if (g_vv.virt_active && g_hw_dac_mirror_stale)
+            hw_mirror_dac_init();
         return;
     }
     if (ax == 0xDE05u) {
@@ -6054,6 +6644,8 @@ void vv_on_vcpi(struct Client_Reg_Struc *pcl) {
     g_vcpi_in_pm = 1u;
     g_vcpi_pm_idle_ticks = 0u;
     g_int08_chain_seen = 0u;
+    if (g_vv.virt_active && g_hw_dac_mirror_stale)
+        hw_mirror_dac_init();
 
     uint32_t esi = pcl->Client_ESI;
     if (esi >= 0x00000500u && esi <= 0x000FFFF0u && g_v86_ptes && g_vcpi_pd && g_vcpi_pt0 &&
@@ -6118,8 +6710,14 @@ void vv_on_int33(struct Client_Reg_Struc *pcl) {
     if (!g_vv.virt_active || !pcl)
         return;
     uint16_t ax = (uint16_t)(pcl->Client_EAX & 0xFFFFu);
-    if (ax == 0x0003u || ax == 0x0005u || ax == 0x0006u || ax == 0x000Bu)
+    if (ax == 0x0003u || ax == 0x0005u || ax == 0x0006u || ax == 0x000Bu) {
+        if (g_vv.sync.has_vsync_poll) {
+            uint16_t bda_tick = bda_read16(0x46Cu);
+            if ((uint16_t)(bda_tick - g_vv.sync.last_vsync_bda) < 2u)
+                return;
+        }
         maybe_scanout_throttled(0);
+    }
 }
 
 void vv_get_dbg(uint32_t idx, uint32_t *out_a, uint32_t *out_b) {

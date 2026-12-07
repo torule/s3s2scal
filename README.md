@@ -76,6 +76,7 @@ Common flags (shared identically between `JLOAD.EXE` and `S3S2SCAL.COM`):
 - `AUTO` / `SAVAGE_IX_S2` (`S2`) / `CT_HIQV` / `CPU` — Select the scaling backend (`AUTO` chooses `savage_ix_s2` > `ct_hiqv` > `cpu`).
 - `MAXW:n` / `MAXH:n` — Override target VBE panel bounds (`320..2048` x `200..2048`).
 - `[NO]VBE` — Enable (`VBE`, default ON) or disable (`NOVBE`) Virtual VBE 1.2/2.0 and bare-VCPI scaling for modes smaller than the panel.
+- `[NO]VSYNC70` — Opt-in (`NOVSYNC70` default OFF) synthetic `70.09 Hz` `0x3DA` VBlank for `200`/`350`/`400`-line VGA modes while keeping physical scanout at `~60 Hz`.
 - `STATUS` / `DBG` — Show active configuration, backend/scaler/LFB status, or detailed Virtual VGA/VCPI/`#PF` diagnostics.
 
 The build also produces four optional companion utilities in `build/`: `S3S2DEMO.COM` (33-slide visual regression suite), `S3S2TEST.COM` (24-check automated self-test), `S3S2MARK.COM` (Ring-0 scanout benchmark), and `S3FPEXP.COM` (standalone S3 Savage flat-panel expansion register tool that works even without JEMM386 or `S3S2SCAL.DLL` installed).

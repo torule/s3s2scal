@@ -13,7 +13,7 @@
 #define S3_VER_MAJOR 0u
 #endif
 #ifndef S3_VER_MINOR
-#define S3_VER_MINOR 1u
+#define S3_VER_MINOR 2u
 #endif
 #ifndef S3_VER_PATCH
 #define S3_VER_PATCH 0u
@@ -22,7 +22,7 @@
 #define S3_API_VERSION 1u
 #endif
 #ifndef S3_VER_STR
-#define S3_VER_STR "0.1.0"
+#define S3_VER_STR "0.2.0"
 #endif
 
 #define S3_VER_API_MAGIC 0x53320000u

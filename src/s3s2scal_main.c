@@ -3,7 +3,7 @@
  *
  * Uses the shared freestanding `cmd_parse.h` parser so all configuration flags
  * (`ON`/`OFF`, `LB1610`/`NOLB1610`, `AUTO`/`SAVAGE_IX_S2`/`S2`/`CT_HIQV`/`CPU`,
- * `SCALE4X`/`3X`/`2X`, `SCALENX`, `BILINEAR`, `MMX`, `MMX2`, `[NO]VBE`, `MAXW`, `MAXH`)
+ * `SCALE4X`/`3X`/`2X`, `SCALENX`, `BILINEAR`, `MMX`, `MMX2`, `[NO]VBE`, `[NO]VSYNC70`, `MAXW`, `MAXH`)
  * match `JLOAD S3S2SCAL.DLL`.
  */
 #include "com16_rt.h"
@@ -107,6 +107,7 @@ static void print_usage(void) {
             "  Scalers : [NO]SCALE4X | [NO]SCALE3X | [NO]SCALE2X | [NO]SCALENX | [NO]BILINEAR\r\n"
             "  SIMD    : [NO]MMX | [NO]MMX2\r\n"
             "  Virtual : [NO]VBE (DOS/4GW & VBE 1.2/2.0 virt, default ON)\r\n"
+            "            [NO]VSYNC70 (synth 70Hz 0x3DA for 200/400L, default OFF)\r\n"
             "  Bounds  : MAXW:320..2048 | MAXH:200..2048\r\n");
 }
 
@@ -238,6 +239,7 @@ static void run_status(void) {
 
     out_str("  Stats  : Applies=0x"); out_hex32(r.ecx);
     out_str(", Traps=0x"); out_hex32(r.edx);
+    out_str(", VSync70="); out_str(s3_ext_is_vsync70(ext.ebp) ? "ON" : "OFF");
     out_str("\r\n");
 
     struct S3ApiRegs vbe = { 0 };
@@ -380,6 +382,7 @@ int com16_main(void) {
                                   (new_simd & SIMD_CAP_MMX) ? 1u : 0u,
                                   (new_simd & SIMD_CAP_MMX2) ? 1u : 0u, set_max) | auto_flag;
         cfg.ebx = s3_pack_cfg_vbe(cfg.ebx, act.act_vbe);
+        cfg.ebx = s3_pack_cfg_vsync70(cfg.ebx, act.act_vsync70);
         if (set_max) {
             uint16_t nw = act.set_maxw ? act.maxw : cur_maxw;
             uint16_t nh = act.set_maxh ? act.maxh : cur_maxh;

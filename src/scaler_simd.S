@@ -187,64 +187,58 @@ _scale2x_line_mmx:
     movq    2(%esi), %mm2       /* F */
     movq    (%esi), %mm7        /* E */
 
-    movq    %mm3, %mm0
+    movq    %mm3, %mm0          /* B */
+    movq    %mm1, %mm5          /* D */
     pcmpeqw %mm4, %mm0          /* B == H */
-    movq    %mm1, %mm5
     pcmpeqw %mm2, %mm5          /* D == F */
     por     %mm5, %mm0          /* mm0 = not_cond = (B==H)|(D==F) */
 
-    /* E0 = (~not_cond & (D == B)) ? D : E */
-    movq    %mm1, %mm5
-    pcmpeqw %mm3, %mm5
+    /* E0 = (~not_cond & (D == B)) ? D : E ; E1 = (~not_cond & (B == F)) ? F : E */
+    movq    %mm1, %mm5          /* D */
+    pcmpeqw %mm3, %mm5          /* D == B */
+    pcmpeqw %mm2, %mm3          /* B == F (clobbers mm3=B safely after D==B) */
     movq    %mm0, %mm6
     pandn   %mm5, %mm6          /* mask0 */
     movq    %mm1, %mm5
     pxor    %mm7, %mm5
     pand    %mm6, %mm5
-    pxor    %mm7, %mm5          /* mm5 = E0 */
-
-    /* E1 = (~not_cond & (B == F)) ? F : E (clobbers mm3=B safely now) */
-    pcmpeqw %mm2, %mm3          /* B == F */
     movq    %mm0, %mm6
     pandn   %mm3, %mm6          /* mask1 */
+    pxor    %mm7, %mm5          /* mm5 = E0 */
     movq    %mm2, %mm3
     pxor    %mm7, %mm3
     pand    %mm6, %mm3
+    addl    $8, %ebx
     pxor    %mm7, %mm3          /* mm3 = E1 */
 
     movq    %mm5, %mm6
     punpcklwd %mm3, %mm6        /* [E0_0, E1_0, E0_1, E1_1] */
     punpckhwd %mm3, %mm5        /* [E0_2, E1_2, E0_3, E1_3] */
+    addl    $8, %esi
+    addl    $8, %edx
     movq    %mm6, 0(%edi)
+
+    /* E2 = (~not_cond & (D == H)) ? D : E ; E3 = (~not_cond & (H == F)) ? F : E */
+    movq    %mm1, %mm3          /* D */
+    pcmpeqw %mm4, %mm3          /* D == H */
     movq    %mm5, 8(%edi)
-
-    /* E2 = (~not_cond & (D == H)) ? D : E */
-    movq    %mm1, %mm5
-    pcmpeqw %mm4, %mm5
+    pcmpeqw %mm2, %mm4          /* H == F (clobbers H) */
     movq    %mm0, %mm6
-    pandn   %mm5, %mm6
-    movq    %mm1, %mm5
-    pxor    %mm7, %mm5
-    pand    %mm6, %mm5
-    pxor    %mm7, %mm5          /* mm5 = E2 */
-
-    /* E3 = (~not_cond & (H == F)) ? F : E (clobbers mm0, mm2, mm4 safely) */
-    pcmpeqw %mm2, %mm4          /* H == F */
-    pandn   %mm4, %mm0          /* mask3 */
-    pxor    %mm7, %mm2
+    pandn   %mm3, %mm6          /* mask2 */
+    pandn   %mm4, %mm0          /* mask3 (clobbers not_cond) */
+    pxor    %mm7, %mm1          /* D ^ E */
+    pxor    %mm7, %mm2          /* F ^ E */
+    pand    %mm6, %mm1
     pand    %mm0, %mm2
+    addl    $16, %edi
+    pxor    %mm7, %mm1          /* mm1 = E2 */
     pxor    %mm7, %mm2          /* mm2 = E3 */
 
-    movq    %mm5, %mm6
+    movq    %mm1, %mm6
     punpcklwd %mm2, %mm6        /* [E2_0, E3_0, E2_1, E3_1] */
-    punpckhwd %mm2, %mm5        /* [E2_2, E3_2, E2_3, E3_3] */
+    punpckhwd %mm2, %mm1        /* [E2_2, E3_2, E2_3, E3_3] */
     movq    %mm6, 0(%ebp)
-    movq    %mm5, 8(%ebp)
-
-    addl    $8, %esi
-    addl    $8, %ebx
-    addl    $8, %edx
-    addl    $16, %edi
+    movq    %mm1, 8(%ebp)
     addl    $16, %ebp
     decl    %ecx
     jnz     .L2x_loop
@@ -1065,5 +1059,151 @@ _nn_horiz_5to16_mmx2:
     jnz     1b
 2:
     popl    %edi
+    popl    %esi
+    ret
+
+/*
+ * void blit_8to16_row(uint32_t *dst32, const uint32_t *src32,
+ *                     const uint32_t *dac32, uint32_t quads)
+ * Converts 4 8bpp pixels/iter -> 2 RGB565/555 dwords using split 2 KB LUT:
+ *   dac32[0..255] = c, dac32[256..511] = c << 16 (at +1024).
+ * Zero 66h prefixes, zero movzx partial-reg stalls, zero Pentium P55C AGIs.
+ */
+.globl _blit_8to16_row
+_blit_8to16_row:
+    pushl   %ebx
+    pushl   %esi
+    pushl   %edi
+    pushl   %ebp
+
+    /* stack: ebp(4) edi(4) esi(4) ebx(4) ret(4) -> args at +20..+32 */
+    movl    20(%esp), %edi      /* dst32 */
+    movl    24(%esp), %esi      /* src32 */
+    movl    28(%esp), %ebp      /* dac32 */
+    movl    32(%esp), %ecx      /* quads */
+    testl   %ecx, %ecx
+    jz      .L8t16_done
+
+.L8t16_loop:
+    movzbl  0(%esi), %eax
+    movzbl  1(%esi), %ebx
+    movzbl  2(%esi), %edx
+    movl    0(%ebp,%eax,4), %eax
+    movl    1024(%ebp,%ebx,4), %ebx
+    orl     %ebx, %eax
+    movl    0(%ebp,%edx,4), %edx
+    movzbl  3(%esi), %ebx
+    movl    %eax, 0(%edi)
+    addl    $4, %esi
+    movl    1024(%ebp,%ebx,4), %ebx
+    addl    $8, %edi
+    orl     %ebx, %edx
+    movl    %edx, -4(%edi)
+    decl    %ecx
+    jnz     .L8t16_loop
+
+.L8t16_done:
+    popl    %ebp
+    popl    %edi
+    popl    %esi
+    popl    %ebx
+    ret
+
+/*
+ * void vbe_hash_row_mmx(const uint32_t *raw32, uint32_t n_dwords,
+ *                       uint32_t *out_h1, uint32_t *out_h2)
+ * Base MMX1 64-bit row digest (caller holds simd_fpu_begin; zero .rodata relocs).
+ */
+.globl _vbe_hash_row_mmx
+_vbe_hash_row_mmx:
+    pushl   %esi
+    pushl   %ebx
+    movl    12(%esp), %esi      /* raw32 */
+    movl    16(%esp), %ecx      /* n_dwords */
+
+    movl    $0x85EBCA6B, %eax
+    movl    $0x9E3779B9, %ebx
+    movd    %eax, %mm0
+    movd    %ebx, %mm4
+    movl    $0x27D4EB4F, %eax
+    movl    $0xC2B2AE35, %ebx
+    psllq   $32, %mm4
+    movd    %eax, %mm1
+    por     %mm4, %mm0          /* mm0 = [0x9E3779B9, 0x85EBCA6B] */
+    movd    %ebx, %mm5
+    movl    $1, %eax
+    movl    $2, %ebx
+    psllq   $32, %mm5
+    movd    %eax, %mm7
+    por     %mm5, %mm1          /* mm1 = [0xC2B2AE35, 0x27D4EB4F] */
+    movd    %ebx, %mm5
+    pxor    %mm6, %mm6          /* mm6 = [0, 0] position counter */
+    psllq   $32, %mm5
+    por     %mm5, %mm7          /* mm7 = [2, 1] */
+
+    movl    %ecx, %edx
+    shrl    $2, %ecx
+    jz      .Lvh_tail
+
+.Lvh_loop4:
+    movq    0(%esi), %mm2
+    movq    %mm0, %mm4
+    pslld   $7, %mm0
+    paddd   %mm7, %mm6
+    psrld   $25, %mm4
+    movq    %mm1, %mm5
+    por     %mm4, %mm0
+    movq    8(%esi), %mm3
+    pslld   $13, %mm1
+    paddd   %mm2, %mm0
+    psrld   $19, %mm5
+    pxor    %mm6, %mm3
+    por     %mm5, %mm1
+    addl    $16, %esi
+    pxor    %mm3, %mm1
+    paddd   %mm3, %mm0
+    paddd   %mm2, %mm1
+    decl    %ecx
+    jnz     .Lvh_loop4
+
+.Lvh_tail:
+    movq    %mm0, %mm4
+    psrlq   $32, %mm4
+    movq    %mm1, %mm5
+    psrlq   $32, %mm5
+    movd    %mm0, %eax
+    movd    %mm4, %ebx
+    roll    $5, %ebx
+    xorl    %ebx, %eax
+    movd    %mm1, %ecx
+    movd    %mm5, %ebx
+    roll    $11, %ebx
+    addl    %ebx, %ecx
+
+    andl    $3, %edx
+    jz      .Lvh_finalize
+.Lvh_tail_loop:
+    movl    (%esi), %ebx
+    roll    $7, %eax
+    addl    $4, %esi
+    addl    %ebx, %eax
+    roll    $13, %ecx
+    xorl    %ebx, %ecx
+    decl    %edx
+    jnz     .Lvh_tail_loop
+
+.Lvh_finalize:
+    movl    %eax, %ebx
+    shrl    $16, %ebx
+    xorl    %ebx, %eax
+    movl    %ecx, %ebx
+    shrl    $15, %ebx
+    xorl    %ebx, %ecx
+
+    movl    20(%esp), %esi      /* out_h1 */
+    movl    24(%esp), %edx      /* out_h2 */
+    movl    %eax, (%esi)
+    movl    %ecx, (%edx)
+    popl    %ebx
     popl    %esi
     ret

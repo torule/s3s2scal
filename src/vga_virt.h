@@ -155,6 +155,10 @@ extern void bilin_vert_555_mmx2_nt(uint16_t *dst, const uint16_t *s0_r, const ui
                                    uint32_t plane_stride, uint32_t wy, uint32_t count4);
 extern void nn_horiz_5to8_mmx2(uint16_t *dst, const uint16_t *src, uint32_t groups);
 extern void nn_horiz_5to16_mmx2(uint16_t *dst, const uint16_t *src, uint32_t groups);
+extern void blit_8to16_row(uint32_t *dst32, const uint32_t *src32,
+                           const uint32_t *dac32, uint32_t quads);
+extern void vbe_hash_row_mmx(const uint32_t *raw32, uint32_t n_dwords,
+                             uint32_t *out_h1, uint32_t *out_h2);
 
 /* --- Shared hardware state & display backends (jlm_main.c) --- */
 extern volatile uint8_t *g_lfb;
@@ -162,6 +166,7 @@ extern uint8_t  g_scaling_enabled;
 extern uint8_t  g_lb1610_mode;
 extern uint8_t  g_pixel_555;
 extern uint8_t  g_cfg_vbe_virt;
+extern uint8_t  g_cfg_vsync70;
 
 struct VbeVirtModeInfo {
     uint16_t mode;
@@ -191,6 +196,7 @@ void hw_remove_virt_hooks(void);
 
 const struct HwOverlayCaps *hw_get_overlay_caps(void);
 int      hw_is_overlay_backend(void);
+int      hw_is_lfb_wc(void);
 int      hw_primary_uses_dac(void);
 uint32_t hw_align_overlay_pitch(uint32_t width_px);
 uint8_t  hw_get_active_backend(void);
@@ -244,6 +250,7 @@ int  vv_activate(struct Client_Reg_Struc *pcl);
 void vv_deactivate(struct Client_Reg_Struc *pcl, int restore_bios_mode);
 void vv_set_lb1610_mode(void);
 void vv_refresh_scaler(void);
+void vv_reset_vsync70(void);
 int  vv_reconfigure_display(struct Client_Reg_Struc *pcl);
 volatile uint32_t *vv_get_pte_map(void);
 uint8_t *vv_get_phys_vga(void);

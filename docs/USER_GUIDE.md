@@ -98,6 +98,7 @@ When active, `S3S2SCAL.DLL`:
 - `BILINEAR` / `NOBILINEAR` — Enable/disable software `Bilinear` (or hardware `CT_HIQV` overlay interpolation; falls back to `NN` / `CT_HIQV-NN` when disabled).
 - `MMX` / `NOMMX`, `MMX2` / `NOMMX2` — Enable/disable `MMX` and `MMX2` (`PSHUFW`/`PMOVMSKB`/`MOVNTQ`) runtime dispatch (both `ON` by default; `NOMMX` disables both).
 - `VBE` / `NOVBE` — Enable/disable DOS/4GW & Virtual VBE 1.2/2.0 scaling (`VBE` **ON** by default; allocates an XMS linear framebuffer and hooks `INT 67h` VCPI + `INT 33h` mouse polling while virtualized).
+- `VSYNC70` / `NOVSYNC70` — Enable/disable synthetic `70.09 Hz` `0x3DA` VBlank synthesis on standard VGA modes (`NOVSYNC70` **OFF** by default so scanout paces smoothly at physical `60 Hz`; enable `VSYNC70` for games whose OPL3 music or timing locks onto `70 Hz` VBlank polling).
 - `MAXW:nnnn` / `MAXH:nnnn` — Cap target VBE panel width (`320..2048`) and height (`200..2048`); defaults to detected native S3 or C&T HiQV panel size when active, else `1024x768`.
 
 > **Note:** On systems without Savage or C&T HiQV hardware, `S3S2SCAL.DLL` automatically selects the `cpu` backend unless `SAVAGE_IX_S2` / `S2` or `CT_HIQV` is explicitly forced on `JLOAD`. While scaling is enabled (`Scaling=ON`), switching to a hardware-passthrough SVGA/VBE mode (`>=` panel, `24/32bpp`, or any `>= 0x100` mode when `NOVBE` is set) temporarily suspends virtualization and automatically re-activates it when returning to a standard VGA or virtual VBE mode.
@@ -113,7 +114,7 @@ Run `S3S2SCAL` from DOS with one or more space-separated tokens:
 ```text
 S3S2SCAL [ON | OFF | LB1610 | NOLB1610 | AUTO | SAVAGE_IX_S2 | S2 | CT_HIQV | CPU |
           [NO]SCALE4X | [NO]SCALE3X | [NO]SCALE2X | [NO]SCALENX | [NO]BILINEAR |
-          [NO]MMX | [NO]MMX2 | [NO]VBE | MAXW:n | MAXH:n | APPLY | STATUS | DBG | /?]
+          [NO]MMX | [NO]MMX2 | [NO]VBE | [NO]VSYNC70 | MAXW:n | MAXH:n | APPLY | STATUS | DBG | /?]
 ```
 
 | Command | Effect |
@@ -125,6 +126,7 @@ S3S2SCAL [ON | OFF | LB1610 | NOLB1610 | AUTO | SAVAGE_IX_S2 | S2 | CT_HIQV | CP
 | `[NO]BILINEAR` | Toggle software `Bilinear` or hardware `CT_HIQV` overlay interpolation (falls back to `NN` / `CT_HIQV-NN` when disabled and no `ScaleNx` fits). |
 | `[NO]MMX`, `[NO]MMX2` | Toggle `MMX` and `MMX2` SIMD dispatch (`MMX2 > MMX > Scalar`). |
 | `[NO]VBE` | Enable (`VBE`, default ON) or disable (`NOVBE`) Virtual VBE 1.2/2.0 modes `< panel`. |
+| `[NO]VSYNC70` | Synthesize `70.09 Hz` `0x3DA` VBlank on standard VGA modes (`NOVSYNC70` default OFF) while keeping display scanout throttled to `~60 Hz`. |
 | `MAXW:n`, `MAXH:n` | Override maximum VBE LFB resolution (`320..2048` x `200..2048`). |
 | `APPLY` | Re-apply backend/scaler geometry immediately (or activate if enabled). |
 | `STATUS` *(or no args)* | Print `Scaling`, `Backend`, `LB1610`, active `VBE` mode/`WxHxBPP`, `MaxBounds`, `View`, active & enabled scalers, SIMD tier, `LFB` (`WC`/`WT`), adapter registers, and `VBE/PM` (`XmsLFB`, virtual VBE mode, VCPI `PT0` status). |
